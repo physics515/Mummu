@@ -32,7 +32,9 @@ fn main() {
     } else {
         mummu::backend::cpu_device()
     };
-    let model = Kokoro::load(Path::new(&a[1]), &device).expect("load");
+    let mut model = Kokoro::load(Path::new(&a[1]), &device).expect("load");
+    let half = std::env::var_os("KOKORO_HALF").is_some();
+    model.set_half_vocoder(half);
     let voice = read_voice(Path::new(&a[2])).expect("voice");
     let load = t0.elapsed().as_secs_f64();
     let t = Instant::now();
@@ -72,8 +74,8 @@ fn main() {
         audio += secs;
     }
     println!(
-        "mummu {} speed {speed}: load {load:.2}s warm-up {warm:.2}s first {first:.2}s RTF {:.2} ({audio:.1}s audio)",
-        a[4],
+        "mummu {}{} speed {speed}: load {load:.2}s warm-up {warm:.2}s first {first:.2}s RTF {:.2} ({audio:.1}s audio)",
+        a[4], if half { " f16-vocoder" } else { "" },
         synth / audio
     );
 }

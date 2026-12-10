@@ -14,7 +14,8 @@
 //!   cargo test -p mummu --release --test parity_kokoro -- --ignored --nocapture
 //! ```
 //!
-//! `MUMMU_KOKORO_GPU=1` runs the same gate on wgpu.
+//! `MUMMU_KOKORO_GPU=1` runs the same gate on wgpu; `MUMMU_KOKORO_HALF=1`
+//! runs it with the vocoder's convolutions in f16.
 //!
 //! Gate: durations **identical** on every sentence; audio within
 //! [`MAX_ABS`] sample-wise and SNR ≥ [`MIN_SNR_DB`] against the reference.
@@ -87,7 +88,8 @@ fn kokoro_matches_pytorch_fp32() {
     } else {
         mummu::backend::cpu_device()
     };
-    let model = Kokoro::load(&env("MUMMU_KOKORO_PTH"), &device).expect("load");
+    let mut model = Kokoro::load(&env("MUMMU_KOKORO_PTH"), &device).expect("load");
+    model.set_half_vocoder(std::env::var_os("MUMMU_KOKORO_HALF").is_some());
     let voice = read_voice(&env("MUMMU_KOKORO_VOICE")).expect("voice");
     let golden = env("MUMMU_KOKORO_GOLDEN");
     let ids = std::fs::read_to_string(golden.join("ids.txt")).expect("ids.txt");

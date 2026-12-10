@@ -38,7 +38,7 @@ use std::path::Path;
 
 use burn::tensor::module::{conv_transpose1d, conv1d};
 use burn::tensor::ops::{ConvOptions, ConvTransposeOptions};
-use burn::tensor::{Device, Int, Tensor, TensorData, activation};
+use burn::tensor::{Device, FloatDType, Int, Tensor, TensorData, activation};
 
 /// Output sample rate.
 pub const SAMPLE_RATE: u32 = 24_000;
@@ -203,6 +203,22 @@ struct Conv {
     w: Tensor<3>,
     b: Option<Tensor<1>>,
     opt: ConvOptions<1>,
+    half: Option<Half>,
+}
+
+/// f16 copies of a conv's weight and bias (see [`Kokoro::set_half_vocoder`]).
+struct Half {
+    w: Tensor<3>,
+    b: Option<Tensor<1>>,
+}
+
+impl Half {
+    fn of(w: &Tensor<3>, b: &Option<Tensor<1>>) -> Self {
+        Self {
+            w: w.clone().cast(FloatDType::F16),
+            b: b.clone().map(|b| b.cast(FloatDType::F16)),
+        }
+    }
 }
 
 impl Conv {
@@ -213,6 +229,7 @@ impl Conv {
             w: w.conv_w(p)?,
             b: bias,
             opt: ConvOptions::new([stride], [pad], [dil], 1),
+            half: None,
         })
     }
 
@@ -220,8 +237,21 @@ impl Conv {
         Self::load(w, p, 1, (k * dil - dil) / 2, dil)
     }
 
+    fn set_half(&mut self, on: bool) {
+        self.half = on.then(|| Half::of(&self.w, &self.b));
+    }
+
     fn fwd(&self, x: Tensor<3>) -> Tensor<3> {
-        conv1d(x, self.w.clone(), self.b.clone(), self.opt.clone())
+        match &self.half {
+            None => conv1d(x, self.w.clone(), self.b.clone(), self.opt.clone()),
+            Some(h) => conv1d(
+                x.cast(FloatDType::F16),
+                h.w.clone(),
+                h.b.clone(),
+                self.opt.clone(),
+            )
+            .cast(FloatDType::F32),
+        }
     }
 }
 
@@ -229,6 +259,7 @@ struct ConvT {
     w: Tensor<3>,
     b: Option<Tensor<1>>,
     opt: ConvTransposeOptions<1>,
+    half: Option<Half>,
 }
 
 impl ConvT {
@@ -246,11 +277,25 @@ impl ConvT {
             w: w.conv_w(p)?,
             b: bias,
             opt: ConvTransposeOptions::new([stride], [pad], [pad_out], [1], groups),
+            half: None,
         })
     }
 
+    fn set_half(&mut self, on: bool) {
+        self.half = on.then(|| Half::of(&self.w, &self.b));
+    }
+
     fn fwd(&self, x: Tensor<3>) -> Tensor<3> {
-        conv_transpose1d(x, self.w.clone(), self.b.clone(), self.opt.clone())
+        match &self.half {
+            None => conv_transpose1d(x, self.w.clone(), self.b.clone(), self.opt.clone()),
+            Some(h) => conv_transpose1d(
+                x.cast(FloatDType::F16),
+                h.w.clone(),
+                h.b.clone(),
+                self.opt.clone(),
+            )
+            .cast(FloatDType::F32),
+        }
     }
 }
 
@@ -293,7 +338,13 @@ fn style_affine(fc: &Lin, s: &Tensor<2>) -> (Tensor<2>, Tensor<2>) {
 fn adain(fc: &Lin, x: Tensor<3>, s: &Tensor<2>) -> Tensor<3> {
     let (g, b) = style_affine(fc, s);
     let c = g.dims()[1];
-    norm_last(x, 1e-5) * g.add_scalar(1.0).reshape([1, c, 1]) + b.reshape([1, c, 1])
+    // Fold norm and affine into a per-channel scale and shift so the
+    // full-length tensor is touched twice (stats, then one mul-add) instead of
+    // four times.
+    let (var, mean) = x.clone().var_mean_bias(2);
+    let scale = g.add_scalar(1.0).reshape([1, c, 1]) / var.add_scalar(1e-5).sqrt();
+    let shift = b.reshape([1, c, 1]) - mean * scale.clone();
+    x * scale + shift
 }
 
 /// `AdaLayerNorm` over channels. `x`: `[T, C]`.
@@ -305,7 +356,7 @@ fn ada_layer_norm(fc: &Lin, x: Tensor<2>, s: &Tensor<2>) -> Tensor<2> {
 /// Snake: `x + sin(a x)^2 / a`, `a`: `[1, C, 1]`.
 fn snake(x: Tensor<3>, a: &Tensor<3>) -> Tensor<3> {
     let s = (x.clone() * a.clone()).sin();
-    x + s.clone() * s / a.clone()
+    x + s.clone() * s * a.clone().recip()
 }
 
 /// Nearest-neighbour ×2 along time. `[1, C, T]` → `[1, C, 2T]`.
@@ -472,6 +523,12 @@ impl AdaInResBlock1 {
             b.alpha2.push(w.t3(&format!("{p}.alpha2.{j}"))?);
         }
         Ok(b)
+    }
+
+    fn set_half(&mut self, on: bool) {
+        for c in self.convs1.iter_mut().chain(&mut self.convs2) {
+            c.set_half(on);
+        }
     }
 
     fn fwd(&self, mut x: Tensor<3>, s: &Tensor<2>) -> Tensor<3> {
@@ -786,6 +843,16 @@ impl Generator {
         }
         out.iter_mut().for_each(|x| *x = x.tanh());
         out
+    }
+
+    fn set_half(&mut self, on: bool) {
+        self.ups.iter_mut().for_each(|c| c.set_half(on));
+        self.noise_convs.iter_mut().for_each(|c| c.set_half(on));
+        self.resblocks
+            .iter_mut()
+            .chain(&mut self.noise_res)
+            .for_each(|r| r.set_half(on));
+        self.conv_post.set_half(on);
     }
 
     fn fwd(&self, mut x: Tensor<3>, s: &Tensor<2>, har_src: Vec<f32>) -> Tensor<1> {
@@ -1135,6 +1202,14 @@ impl Kokoro {
     #[must_use]
     pub const fn device(&self) -> &Device {
         &self.device
+    }
+
+    /// Run the vocoder's convolutions in f16 (activations cast in and out
+    /// per conv; norms, Snake and the STFT stay f32). On aarch64 with FEAT_FP16
+    /// burn-flex's gemm uses NEON fp16 FMLA (8 lanes, f16 accumulation); on
+    /// x86 it is emulated and slower. Off by default.
+    pub fn set_half_vocoder(&mut self, on: bool) {
+        self.decoder.generator.set_half(on);
     }
 }
 
