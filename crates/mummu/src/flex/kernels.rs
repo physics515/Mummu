@@ -580,7 +580,16 @@ pub fn gemv_q4n_vnni(w: &PackedQ4, acts: &Q8Acts, out: &mut [f32]) {
                 }
                 // SAFETY: vnni_available() checked above; slices are exactly
                 // k/2 packed bytes, k i8 activations, k/64 chunk pairs.
-                *o = unsafe { row_dot_vnni(w.row_qs(n), &acts.qs, &combined) };
+                #[cfg(target_arch = "x86_64")]
+                {
+                    *o = unsafe { row_dot_vnni(w.row_qs(n), &acts.qs, &combined) };
+                }
+                // vnni_available() is false off x86_64, so the scalar path returned above.
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    let _ = (o, &combined);
+                    unreachable!("VNNI path off x86_64");
+                }
             }
         });
 }
@@ -890,6 +899,7 @@ pub fn gemm_q4n_vnni(w: &PackedQ4, acts: &Q8ActsBatch, out: &mut [f32]) {
                 }
                 // SAFETY: vnni_available() checked; slices sized by the
                 // asserts above; each (row, col) written exactly once.
+                #[cfg(target_arch = "x86_64")]
                 unsafe {
                     let mut ys = [0.0f32; GEMM_MR];
                     row_dot_vnni_mr(
@@ -902,6 +912,11 @@ pub fn gemm_q4n_vnni(w: &PackedQ4, acts: &Q8ActsBatch, out: &mut [f32]) {
                     for (r, &y) in ys[..mrl].iter().enumerate() {
                         *out_ptr.0.add((mb + r) * n + col) = y;
                     }
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    let _ = (&combined, &out_ptr);
+                    unreachable!("VNNI path off x86_64");
                 }
             }
             mb += mrl;
