@@ -415,8 +415,43 @@ fn to_tc(x: Tensor<3>) -> Tensor<2> {
 struct BiLstm {
     wih: Tensor<2>, // [in, 8H]: forward 4H | reverse 4H
     b: Tensor<1>,   // [8H]: b_ih + b_hh, both directions
-    whh: Tensor<3>, // [2, H, 4H]
+    /// Recurrent weights on the host, row-major `[2][H][4H]`.
+    whh_host: Vec<f32>,
     h: usize,
+}
+
+/// One LSTM direction on the host. `xw`: `[T][4H]` input projections (with
+/// bias), already in step order; `whh`: `[H][4H]`. Returns `[T][H]`.
+fn lstm_dir(xw: &[f32], whh: &[f32], hh: usize) -> Vec<f32> {
+    let h4 = 4 * hh;
+    let t = xw.len() / h4;
+    let sig = |v: f32| 1.0 / (1.0 + (-v).exp());
+    let mut h = vec![0.0f32; hh];
+    let mut c = vec![0.0f32; hh];
+    let mut g = vec![0.0f32; h4];
+    let mut out = vec![0.0f32; t * hh];
+    for step in 0..t {
+        g.copy_from_slice(&xw[step * h4..(step + 1) * h4]);
+        // g += h · Whh as a sum of scaled rows: contiguous axpy, vectorised.
+        for (k, &hk) in h.iter().enumerate() {
+            if hk != 0.0 {
+                let row = &whh[k * h4..(k + 1) * h4];
+                for (gj, wj) in g.iter_mut().zip(row) {
+                    *gj += hk * wj;
+                }
+            }
+        }
+        for j in 0..hh {
+            let i = sig(g[j]);
+            let f = sig(g[hh + j]);
+            let gg = g[2 * hh + j].tanh();
+            let o = sig(g[3 * hh + j]);
+            c[j] = f * c[j] + i * gg;
+            h[j] = o * c[j].tanh();
+        }
+        out[step * hh..(step + 1) * hh].copy_from_slice(&h);
+    }
+    out
 }
 
 impl BiLstm {
@@ -434,41 +469,46 @@ impl BiLstm {
             0,
         );
         let h = hf.dims()[0];
+        let whh = Tensor::stack::<3>(vec![hf, hr], 0);
         Ok(Self {
             wih: Tensor::cat(vec![f, r], 1),
             b,
-            whh: Tensor::stack(vec![hf, hr], 0),
+            whh_host: readback(whh)?,
             h,
         })
     }
 
-    /// `x`: `[T, in]` → `[T, 2H]` (forward | reverse).
+    /// `x`: `[T, in]` → `[T, 2H]` (forward | reverse). The input projection is
+    /// one matmul on the device; the recurrence (tiny per-step matvecs that
+    /// would otherwise be ~12 dispatches a step) runs on the host, the two
+    /// directions in parallel.
     fn fwd(&self, x: Tensor<2>) -> Tensor<2> {
         let t = x.dims()[0];
-        let h4 = 4 * self.h;
-        let xw = x.matmul(self.wih.clone()) + self.b.clone().unsqueeze::<2>(); // [T, 8H]
-        let fwd = xw.clone().slice([0..t, 0..h4]);
-        let rev = xw.slice([0..t, h4..2 * h4]).flip([0]);
-        let xw = Tensor::stack::<3>(vec![fwd, rev], 0); // [2, T, 4H]
-        let device = xw.device();
-        let mut h = Tensor::<3>::zeros([2, 1, self.h], &device);
-        let mut c = h.clone();
-        let mut outs = Vec::with_capacity(t);
-        let hh = self.h;
+        let device = x.device();
+        let (hh, h4) = (self.h, 4 * self.h);
+        let xw = readback(x.matmul(self.wih.clone()) + self.b.clone().unsqueeze::<2>())
+            .expect("lstm readback"); // [T][8H]
+        let dir = |d: usize| {
+            let mut seq = Vec::with_capacity(t * h4);
+            for step in 0..t {
+                let s = if d == 0 { step } else { t - 1 - step };
+                seq.extend_from_slice(&xw[s * 2 * h4 + d * h4..s * 2 * h4 + (d + 1) * h4]);
+            }
+            lstm_dir(&seq, &self.whh_host[d * hh * h4..(d + 1) * hh * h4], hh)
+        };
+        let (fo, ro) = rayon::join(|| dir(0), || dir(1));
+        let mut out = vec![0.0f32; t * 2 * hh];
         for step in 0..t {
-            let g = xw.clone().slice([0..2, step..step + 1, 0..h4]) + h.matmul(self.whh.clone());
-            let i = activation::sigmoid(g.clone().slice([0..2, 0..1, 0..hh]));
-            let f = activation::sigmoid(g.clone().slice([0..2, 0..1, hh..2 * hh]));
-            let gg = g.clone().slice([0..2, 0..1, 2 * hh..3 * hh]).tanh();
-            let o = activation::sigmoid(g.slice([0..2, 0..1, 3 * hh..4 * hh]));
-            c = f * c + i * gg;
-            h = o * c.clone().tanh();
-            outs.push(h.clone());
+            out[step * 2 * hh..step * 2 * hh + hh].copy_from_slice(&fo[step * hh..(step + 1) * hh]);
+            let rs = t - 1 - step;
+            out[step * 2 * hh + hh..(step + 1) * 2 * hh]
+                .copy_from_slice(&ro[rs * hh..(rs + 1) * hh]);
         }
-        let hs = Tensor::cat(outs, 1); // [2, T, H]
-        let f = hs.clone().slice([0..1, 0..t, 0..hh]).reshape([t, hh]);
-        let r = hs.slice([1..2, 0..t, 0..hh]).reshape([t, hh]).flip([0]);
-        Tensor::cat(vec![f, r], 1)
+        Tensor::<1>::from_data(
+            TensorData::new(out, [t * 2 * hh]),
+            (&device, crate::backend::float_dtype(&device)),
+        )
+        .reshape([t, 2 * hh])
     }
 }
 
@@ -535,6 +575,55 @@ struct AdaInResBlock1 {
     adain2: Vec<Lin>,
     alpha1: Vec<Tensor<3>>,
     alpha2: Vec<Tensor<3>>,
+    /// Host copies of `alpha1`/`alpha2`, set with the int8 path.
+    alpha_host: Option<[Vec<Vec<f32>>; 2]>,
+}
+
+/// Fast `sin` for the host Snake: reduce to `[-π/2, π/2]` branch-free, then a
+/// degree-9 odd polynomial (|error| < 4e-6). Plain arithmetic and selects, so
+/// LLVM vectorises the loops that call it.
+#[inline(always)]
+fn fast_sin(x: f32) -> f32 {
+    const INV_2PI: f32 = 0.159_154_94;
+    const PI2_HI: f32 = 6.283_185_5;
+    const PI2_LO: f32 = -1.748_455_5e-7;
+    const MAGIC: f32 = 12_582_912.0; // 1.5 · 2^23: round to nearest
+    let k = (x * INV_2PI + MAGIC) - MAGIC;
+    let r = (x - k * PI2_HI) - k * PI2_LO; // [-π, π]
+    let half = std::f32::consts::FRAC_PI_2;
+    let r = if r > half {
+        std::f32::consts::PI - r
+    } else if r < -half {
+        -std::f32::consts::PI - r
+    } else {
+        r
+    };
+    let r2 = r * r;
+    r * (1.0
+        + r2 * (-1.0 / 6.0 + r2 * (1.0 / 120.0 + r2 * (-1.0 / 5040.0 + r2 * (1.0 / 362_880.0)))))
+}
+
+/// `snake(adain(x))` on the host, in place over `x`: `[C][T]` row-major,
+/// `g`/`b` the style affine, `alpha` per channel. Channels run in parallel.
+fn adain_snake_host(x: &mut [f32], t: usize, g: &[f32], b: &[f32], alpha: &[f32]) {
+    use rayon::prelude::*;
+    x.par_chunks_mut(t).enumerate().for_each(|(c, row)| {
+        let mean = row.iter().map(|&v| f64::from(v)).sum::<f64>() / t as f64;
+        let var = row
+            .iter()
+            .map(|&v| (f64::from(v) - mean).powi(2))
+            .sum::<f64>()
+            / t as f64;
+        let scale = (1.0 + g[c]) / ((var as f32) + 1e-5).sqrt();
+        let shift = b[c] - mean as f32 * scale;
+        let a = alpha[c];
+        let inv_a = 1.0 / a;
+        for v in row.iter_mut() {
+            let y = *v * scale + shift;
+            let sn = fast_sin(a * y);
+            *v = y + sn * sn * inv_a;
+        }
+    });
 }
 
 impl AdaInResBlock1 {
@@ -546,6 +635,7 @@ impl AdaInResBlock1 {
             adain2: vec![],
             alpha1: vec![],
             alpha2: vec![],
+            alpha_host: None,
         };
         for (j, d) in [1, 3, 5].into_iter().enumerate() {
             b.convs1
@@ -570,10 +660,55 @@ impl AdaInResBlock1 {
         for c in self.convs1.iter_mut().chain(&mut self.convs2) {
             c.set_int8(on)?;
         }
+        self.alpha_host = if on {
+            let host = |v: &[Tensor<3>]| {
+                v.iter()
+                    .map(|a| readback(a.clone()))
+                    .collect::<Res<Vec<_>>>()
+            };
+            Some([host(&self.alpha1)?, host(&self.alpha2)?])
+        } else {
+            None
+        };
         Ok(())
     }
 
+    /// Int8 path: the whole block on the host (adain + Snake fused, convs on
+    /// the int8 kernel), one readback in and one upload out.
+    fn fwd_host(&self, x: Tensor<3>, s: &Tensor<2>, alpha: &[Vec<Vec<f32>>; 2]) -> Tensor<3> {
+        let device = x.device();
+        let [_, c, t] = x.dims();
+        let mut xh = readback(x).expect("resblock readback");
+        let affine = |fc: &Lin| {
+            let h = readback(fc.fwd(s.clone())).expect("style readback");
+            let n = h.len() / 2;
+            (h[..n].to_vec(), h[n..].to_vec())
+        };
+        for j in 0..3 {
+            let (q1, q2) = (
+                self.convs1[j].int8.as_ref().expect("int8 conv"),
+                self.convs2[j].int8.as_ref().expect("int8 conv"),
+            );
+            let mut tmp = xh.clone();
+            let (g, b) = affine(&self.adain1[j]);
+            adain_snake_host(&mut tmp, t, &g, &b, &alpha[0][j]);
+            let mut tmp = q1.forward(&tmp, t);
+            let (g, b) = affine(&self.adain2[j]);
+            adain_snake_host(&mut tmp, t, &g, &b, &alpha[1][j]);
+            let y = q2.forward(&tmp, t);
+            xh.iter_mut().zip(&y).for_each(|(a, b)| *a += b);
+        }
+        Tensor::<1>::from_data(
+            TensorData::new(xh, [c * t]),
+            (&device, crate::backend::float_dtype(&device)),
+        )
+        .reshape([1, c, t])
+    }
+
     fn fwd(&self, mut x: Tensor<3>, s: &Tensor<2>) -> Tensor<3> {
+        if let Some(alpha) = &self.alpha_host {
+            return self.fwd_host(x, s, alpha);
+        }
         for j in 0..3 {
             let t = snake(adain(&self.adain1[j], x.clone(), s), &self.alpha1[j]);
             let t = self.convs1[j].fwd(t);
