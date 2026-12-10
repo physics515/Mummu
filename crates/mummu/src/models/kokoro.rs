@@ -204,6 +204,7 @@ struct Conv {
     b: Option<Tensor<1>>,
     opt: ConvOptions<1>,
     half: Option<Half>,
+    int8: Option<crate::flex::conv_i8::QConv1d>,
 }
 
 /// f16 copies of a conv's weight and bias (see [`Kokoro::set_half_vocoder`]).
@@ -230,6 +231,7 @@ impl Conv {
             b: bias,
             opt: ConvOptions::new([stride], [pad], [dil], 1),
             half: None,
+            int8: None,
         })
     }
 
@@ -241,7 +243,40 @@ impl Conv {
         self.half = on.then(|| Half::of(&self.w, &self.b));
     }
 
+    /// Int8 host kernel for stride-1 convs; others keep their current path.
+    fn set_int8(&mut self, on: bool) -> Res<()> {
+        self.int8 = None;
+        if !on || self.opt.stride[0] != 1 {
+            return Ok(());
+        }
+        let [co, ci, k] = self.w.dims();
+        let w = readback(self.w.clone())?;
+        let b = self.b.clone().map(readback).transpose()?;
+        self.int8 = Some(crate::flex::conv_i8::QConv1d::new(
+            &w,
+            b.as_deref(),
+            co,
+            ci,
+            k,
+            self.opt.dilation[0],
+            self.opt.padding[0],
+        ));
+        Ok(())
+    }
+
     fn fwd(&self, x: Tensor<3>) -> Tensor<3> {
+        if let Some(q) = &self.int8 {
+            let device = x.device();
+            let [_, _, t] = x.dims();
+            let y = q.forward(&readback(x).expect("conv input readback"), t);
+            let n = q.out_len(t);
+            let co = y.len() / n;
+            return Tensor::<1>::from_data(
+                TensorData::new(y, [co * n]),
+                (&device, crate::backend::float_dtype(&device)),
+            )
+            .reshape([1, co, n]);
+        }
         match &self.half {
             None => conv1d(x, self.w.clone(), self.b.clone(), self.opt.clone()),
             Some(h) => conv1d(
@@ -529,6 +564,13 @@ impl AdaInResBlock1 {
         for c in self.convs1.iter_mut().chain(&mut self.convs2) {
             c.set_half(on);
         }
+    }
+
+    fn set_int8(&mut self, on: bool) -> Res<()> {
+        for c in self.convs1.iter_mut().chain(&mut self.convs2) {
+            c.set_int8(on)?;
+        }
+        Ok(())
     }
 
     fn fwd(&self, mut x: Tensor<3>, s: &Tensor<2>) -> Tensor<3> {
@@ -853,6 +895,15 @@ impl Generator {
             .chain(&mut self.noise_res)
             .for_each(|r| r.set_half(on));
         self.conv_post.set_half(on);
+    }
+
+    fn set_int8(&mut self, on: bool) -> Res<()> {
+        for r in self.resblocks.iter_mut().chain(&mut self.noise_res) {
+            r.set_int8(on)?;
+        }
+        // `conv_post` feeds `exp()` (log-magnitude) and `noise_convs.1` is
+        // 22 channels wide: both stay f32.
+        Ok(())
     }
 
     fn fwd(&self, mut x: Tensor<3>, s: &Tensor<2>, har_src: Vec<f32>) -> Tensor<1> {
@@ -1210,6 +1261,16 @@ impl Kokoro {
     /// x86 it is emulated and slower. Off by default.
     pub fn set_half_vocoder(&mut self, on: bool) {
         self.decoder.generator.set_half(on);
+    }
+
+    /// Run the vocoder's residual-stack convolutions with Mummu's int8 host kernel
+    /// ([`crate::flex::conv_i8`]): int8 weights per output channel,
+    /// activations quantised per time step. CPU device only. Off by default.
+    ///
+    /// # Errors
+    /// A weight readback fails.
+    pub fn set_int8_vocoder(&mut self, on: bool) -> Res<()> {
+        self.decoder.generator.set_int8(on)
     }
 }
 

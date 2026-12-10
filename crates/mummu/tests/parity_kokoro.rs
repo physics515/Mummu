@@ -15,7 +15,8 @@
 //! ```
 //!
 //! `MUMMU_KOKORO_GPU=1` runs the same gate on wgpu; `MUMMU_KOKORO_HALF=1`
-//! runs it with the vocoder's convolutions in f16.
+//! runs it with the vocoder's convolutions in f16, `MUMMU_KOKORO_INT8=1` with
+//! its stride-1 convolutions on the int8 host kernel.
 //!
 //! Gate: durations **identical** on every sentence; audio within
 //! [`MAX_ABS`] sample-wise and SNR ≥ [`MIN_SNR_DB`] against the reference.
@@ -90,6 +91,9 @@ fn kokoro_matches_pytorch_fp32() {
     };
     let mut model = Kokoro::load(&env("MUMMU_KOKORO_PTH"), &device).expect("load");
     model.set_half_vocoder(std::env::var_os("MUMMU_KOKORO_HALF").is_some());
+    model
+        .set_int8_vocoder(std::env::var_os("MUMMU_KOKORO_INT8").is_some())
+        .expect("int8");
     let voice = read_voice(&env("MUMMU_KOKORO_VOICE")).expect("voice");
     let golden = env("MUMMU_KOKORO_GOLDEN");
     let ids = std::fs::read_to_string(golden.join("ids.txt")).expect("ids.txt");

@@ -35,6 +35,8 @@ fn main() {
     let mut model = Kokoro::load(Path::new(&a[1]), &device).expect("load");
     let half = std::env::var_os("KOKORO_HALF").is_some();
     model.set_half_vocoder(half);
+    let int8 = std::env::var_os("KOKORO_INT8").is_some();
+    model.set_int8_vocoder(int8).expect("int8");
     let voice = read_voice(Path::new(&a[2])).expect("voice");
     let load = t0.elapsed().as_secs_f64();
     let t = Instant::now();
@@ -75,7 +77,14 @@ fn main() {
     }
     println!(
         "mummu {}{} speed {speed}: load {load:.2}s warm-up {warm:.2}s first {first:.2}s RTF {:.2} ({audio:.1}s audio)",
-        a[4], if half { " f16-vocoder" } else { "" },
+        a[4],
+        if half {
+            " f16-vocoder"
+        } else if int8 {
+            " int8-vocoder"
+        } else {
+            ""
+        },
         synth / audio
     );
 }
