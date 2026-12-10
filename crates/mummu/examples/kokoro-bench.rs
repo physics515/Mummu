@@ -1,0 +1,79 @@
+//! Kokoro-82M speed: `kokoro-bench PTH VOICE.f32 IDS.txt cpu|gpu [SPEED]`.
+//!
+//! `IDS.txt`: one sentence of phoneme ids per line (Tang's G2P output); the
+//! first line is the warm-up, the rest are timed — the same protocol as Tang's
+//! `kokoro_bench` (load, first-sentence latency, RTF = synth s / audio s).
+//! CPU threads: `RAYON_NUM_THREADS`.
+
+use std::path::Path;
+use std::time::Instant;
+
+use mummu::models::kokoro::{Kokoro, SAMPLE_RATE, read_voice};
+
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    assert!(
+        a.len() >= 5,
+        "usage: kokoro-bench PTH VOICE.f32 IDS.txt cpu|gpu [SPEED]"
+    );
+    let speed: f32 = a.get(5).map_or(1.0, |s| s.parse().expect("speed"));
+    let lines: Vec<Vec<u32>> = std::fs::read_to_string(&a[3])
+        .expect("ids")
+        .lines()
+        .map(|l| {
+            l.split_whitespace()
+                .map(|t| t.parse().expect("id"))
+                .collect()
+        })
+        .collect();
+    let t0 = Instant::now();
+    let device = if a[4] == "gpu" {
+        mummu::backend::gpu_device()
+    } else {
+        mummu::backend::cpu_device()
+    };
+    let model = Kokoro::load(Path::new(&a[1]), &device).expect("load");
+    let voice = read_voice(Path::new(&a[2])).expect("voice");
+    let load = t0.elapsed().as_secs_f64();
+    let t = Instant::now();
+    let _ = model
+        .synth(
+            &lines[0],
+            Kokoro::style_row(&voice, lines[0].len()),
+            speed,
+            Some(0),
+        )
+        .expect("warm-up");
+    let warm = t.elapsed().as_secs_f64();
+    let (mut synth, mut audio, mut first) = (0.0, 0.0, 0.0);
+    for (i, ids) in lines[1..].iter().enumerate() {
+        let t = Instant::now();
+        let (s, tm) = model
+            .synth_timed(
+                ids,
+                Kokoro::style_row(&voice, ids.len()),
+                speed,
+                Some(i as u64),
+            )
+            .expect("synth");
+        let dt = t.elapsed().as_secs_f64();
+        let secs = s.pcm.len() as f64 / f64::from(SAMPLE_RATE);
+        println!(
+            "  sentence {i}: {} tokens, {secs:.2}s audio in {dt:.2}s (durations {:.2}s, prosody+decoder {:.2}s, vocoder {:.2}s)",
+            ids.len(),
+            tm.durations,
+            tm.prosody,
+            tm.vocoder
+        );
+        if i == 0 {
+            first = dt;
+        }
+        synth += dt;
+        audio += secs;
+    }
+    println!(
+        "mummu {} speed {speed}: load {load:.2}s warm-up {warm:.2}s first {first:.2}s RTF {:.2} ({audio:.1}s audio)",
+        a[4],
+        synth / audio
+    );
+}

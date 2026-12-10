@@ -6,6 +6,7 @@ use burn::tensor::{Device, Tensor};
 
 use crate::decode::{Generated, OnToken, SamplerOptions, argmax_id, generate_loop, top_k_ids};
 
+pub mod kokoro;
 pub mod lfm2;
 pub mod minilm;
 pub mod olmoe;
