@@ -358,6 +358,7 @@ fn build(cfg: &Lfm2Config, device: &Device) -> Lfm2 {
         bias: false,                     // LFM2 projections are bias-free
         qk_norm_eps: Some(cfg.norm_eps), // per-head q/k RMSNorm
         qk_norm_projection: false,
+        output_gate: false,
     };
     let conv_cfg = ShortConvConfig {
         hidden_size: cfg.hidden_size,

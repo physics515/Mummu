@@ -263,6 +263,7 @@ fn build(cfg: &OlmoeConfig, device: &Device) -> Olmoe {
         bias: false,                         // OLMoE projections are bias-free
         qk_norm_eps: Some(cfg.rms_norm_eps), // q/k RMSNorm over the whole
         qk_norm_projection: true,            // projection, pre head-split
+        output_gate: false,
     };
     let moe_cfg = SparseMoeConfig {
         hidden_size: cfg.hidden_size,
@@ -982,6 +983,7 @@ fn build_q_skeleton(config: &OlmoeConfig, untied: bool, device: &Device) -> Olmo
         bias: false,
         qk_norm_eps: Some(config.rms_norm_eps),
         qk_norm_projection: true,
+        output_gate: false,
     };
     OlmoeQ {
         embed_tokens: EmbeddingConfig::new(config.vocab_size, config.hidden_size).init(device),

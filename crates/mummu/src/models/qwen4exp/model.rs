@@ -43,11 +43,12 @@ use super::teacher;
 use crate::gguf::GgufFile;
 use crate::import::ImportError;
 use crate::models::CausalLm;
-use crate::models::qwen35::{
-    DeltaState, GatedAttention, GatedDeltaNet, PositionTables, Qwen35Config, Qwen35Kv,
-    device_tensor, linear_weight, qlinear, qlinear2,
+use crate::import::{device_tensor, linear_weight};
+use crate::nn::{
+    DeltaState, GatedDeltaNet, GatedDeltaNetConfig, GqaAttention, HybridCache, PositionTables,
+    linear2,
 };
-use crate::nn::{causal_mask, rope_tables};
+use crate::nn::{SwiGluMlp, causal_mask, rope_tables};
 use crate::quant::QuantPolicy;
 
 // ---- Trace (parity debugging) ------------------------------------------------
@@ -389,14 +390,13 @@ impl TrunkWeights {
 pub struct Qwen4expLayer {
     pub hc_attn: HyperConnection,
     pub hc_ffn: HyperConnection,
-    pub self_attn: Option<GatedAttention>,
+    pub self_attn: Option<GqaAttention>,
     pub linear_attn: Option<GatedDeltaNet>,
     pub ple: Option<PleBlock>,
     /// `E → n_experts` router logits (`ffn_gate_inp`, F32 in the file).
     pub router: Linear,
-    pub shared_gate_proj: Linear,
-    pub shared_up_proj: Linear,
-    pub shared_down_proj: Linear,
+    /// The shared expert: the one `SwiGLU` block every model's FFN runs.
+    pub shared: SwiGluMlp,
     /// `ffn_gate_inp_shexp`: a VECTOR, one sigmoid gate per token
     /// (`sigmoid(dot(v, m))`), not a projection.
     pub shared_expert_gate: Param<Tensor<1>>,
@@ -424,8 +424,8 @@ pub struct PleInput {
 pub struct LoadedQwen4exp {
     pub model: Qwen4exp,
     pub config: Qwen4expConfig,
-    /// [`Qwen4expConfig::blocks_config`], built once (sigmoid `DeltaNet` gate).
-    pub blocks: Qwen35Config,
+    /// [`Qwen4expConfig::gdn`], built once (sigmoid `DeltaNet` gate).
+    pub gdn: GatedDeltaNetConfig,
     pub experts: RoutedExperts,
     /// `None` only for a header without PLE.
     pub ple: Option<PleInput>,
@@ -435,7 +435,7 @@ pub struct LoadedQwen4exp {
 /// conv history (9 columns of `H·E`), the last `ngram-1` token ids the PLE
 /// hash reads, and how many tokens have been consumed.
 pub struct Qwen4expCache {
-    pub layers: Vec<Qwen35Kv>,
+    pub layers: Vec<HybridCache>,
     pub ple_conv: Option<PleConvState>,
     pub ple_history: Vec<u32>,
     pub position: usize,
@@ -491,27 +491,28 @@ fn check_stores(
 /// an attention layer, Gated `DeltaNet` otherwise.
 fn token_mixer(
     cfg: &Qwen4expConfig,
-    blocks: &Qwen35Config,
     weights: &mut TrunkWeights,
     layer: usize,
     device: &Device,
-) -> Result<(Option<GatedAttention>, Option<GatedDeltaNet>), String> {
+) -> Result<(Option<GqaAttention>, Option<GatedDeltaNet>), String> {
     let blk = |field: &str| format!("blk.{layer}.{field}");
     if cfg.is_attention(layer) {
         // `init` is lazy (burn params initialize on first read), so the
         // placeholders cost nothing before being replaced.
-        let mut attn = GatedAttention::init(blocks, device);
+        let mut attn = cfg.attention().init(device);
         attn.q_proj = weights.linear(&blk("attn_q.weight"))?;
         attn.k_proj = weights.linear(&blk("attn_k.weight"))?;
         attn.v_proj = weights.linear(&blk("attn_v.weight"))?;
         attn.o_proj = weights.linear(&blk("attn_output.weight"))?;
-        attn.q_norm.gamma = Param::from_tensor(weights.t1(&blk("attn_q_norm.weight"))?);
-        attn.k_norm.gamma = Param::from_tensor(weights.t1(&blk("attn_k_norm.weight"))?);
+        attn.q_norm.as_mut().expect("qk-normed").gamma =
+            Param::from_tensor(weights.t1(&blk("attn_q_norm.weight"))?);
+        attn.k_norm.as_mut().expect("qk-normed").gamma =
+            Param::from_tensor(weights.t1(&blk("attn_k_norm.weight"))?);
         Ok((Some(attn), None))
     } else {
         // Built through `init` for the conv's causal padding (see its
         // docs); only the weights are replaced.
-        let mut delta = GatedDeltaNet::init(blocks, device);
+        let mut delta = GatedDeltaNet::init(&cfg.gdn(), device);
         delta.qkv_proj = weights.linear(&blk("attn_qkv.weight"))?;
         delta.z_proj = weights.linear(&blk("attn_gate.weight"))?;
         delta.beta_proj = weights.linear(&blk("ssm_beta.weight"))?;
@@ -563,7 +564,6 @@ fn assemble(
     device: &Device,
 ) -> Result<LoadedQwen4exp, String> {
     cfg.validate()?;
-    let blocks = cfg.blocks_config();
     let (e, h, eps) = (
         cfg.hidden_size,
         cfg.hyper_connection_count,
@@ -592,7 +592,7 @@ fn assemble(
         let blk = |field: &str| format!("blk.{layer}.{field}");
         let hc_attn = hc(&mut weights, &blk("hc_attn"), true)?;
         let hc_ffn = hc(&mut weights, &blk("hc_ffn"), true)?;
-        let (self_attn, linear_attn) = token_mixer(cfg, &blocks, &mut weights, layer, device)?;
+        let (self_attn, linear_attn) = token_mixer(cfg, &mut weights, layer, device)?;
         let ple = ple_block(cfg, &mut weights, layer)?;
         layers.push(Qwen4expLayer {
             hc_attn,
@@ -601,9 +601,11 @@ fn assemble(
             linear_attn,
             ple,
             router: weights.linear(&blk("ffn_gate_inp.weight"))?,
-            shared_gate_proj: weights.linear(&blk("ffn_gate_shexp.weight"))?,
-            shared_up_proj: weights.linear(&blk("ffn_up_shexp.weight"))?,
-            shared_down_proj: weights.linear(&blk("ffn_down_shexp.weight"))?,
+            shared: SwiGluMlp {
+                gate_proj: weights.linear(&blk("ffn_gate_shexp.weight"))?,
+                up_proj: weights.linear(&blk("ffn_up_shexp.weight"))?,
+                down_proj: weights.linear(&blk("ffn_down_shexp.weight"))?,
+            },
             shared_expert_gate: Param::from_tensor(weights.t1(&blk("ffn_gate_inp_shexp.weight"))?),
         });
     }
@@ -625,7 +627,7 @@ fn assemble(
     Ok(LoadedQwen4exp {
         model,
         config: cfg.clone(),
-        blocks,
+        gdn: cfg.gdn(),
         experts,
         ple,
     })
@@ -783,9 +785,7 @@ impl LoadedQwen4exp {
             TensorData::new(routed, [b, t, e]),
             (&device, crate::backend::float_dtype(&device)),
         );
-        let gate = activation::silu(qlinear(&layer.shared_gate_proj, mixed.clone()));
-        let up = qlinear(&layer.shared_up_proj, mixed.clone());
-        let shared = qlinear(&layer.shared_down_proj, gate.mul(up));
+        let shared = layer.shared.forward(mixed.clone());
         let sgate = activation::sigmoid(
             mixed
                 .reshape([b * t, e])
@@ -904,7 +904,7 @@ impl LoadedQwen4exp {
         layer: &Qwen4expLayer,
         res: Tensor<3>,
         pos: &PositionTables<'_>,
-        kv: &mut Qwen35Kv,
+        kv: &mut HybridCache,
     ) -> Tensor<3> {
         let trace = trace_enabled();
         let (mixed, inject) = layer.hc_attn.mix(res.clone());
@@ -912,11 +912,11 @@ impl LoadedQwen4exp {
         let mixed = teacher::teach(&format!("hc_mixed-{li}"), 0, mixed);
         let inject = teacher::teach(&format!("hc_inject-{li}"), 0, inject);
         let out = match (&layer.self_attn, &layer.linear_attn, kv) {
-            (Some(attn), None, Qwen35Kv::Attn(kv_state)) => {
-                attn.forward(mixed.clone(), &self.blocks, pos, kv_state, None)
+            (Some(attn), None, HybridCache::Attn(kv_state)) => {
+                attn.forward_folded(mixed.clone(), self.config.head_shape(), pos, kv_state, None)
             }
-            (None, Some(delta), Qwen35Kv::Delta(state)) => {
-                delta.forward(mixed.clone(), &self.blocks, state, None)
+            (None, Some(delta), HybridCache::Delta(state)) => {
+                delta.forward(mixed.clone(), &self.gdn, state, None)
             }
             _ => unreachable!("qwen4exp forward: layer/cache kind mismatch at {li}"),
         };
@@ -988,7 +988,7 @@ impl LoadedQwen4exp {
         if trace {
             trace3("result_norm", &hn, 1);
         }
-        let logits = qlinear2(&self.model.lm_head, hn.reshape([1, cfg.hidden_size]));
+        let logits = linear2(&self.model.lm_head, hn.reshape([1, cfg.hidden_size]));
         if teacher::active() {
             let v = cfg.vocab_size;
             let _ = teacher::teach("result_output", 0, logits.clone().reshape([1, 1, v]));
@@ -1051,9 +1051,9 @@ impl CausalLm for LoadedQwen4exp {
             layers: (0..self.config.num_layers)
                 .map(|l| {
                     if self.config.is_attention(l) {
-                        Qwen35Kv::Attn(None)
+                        HybridCache::Attn(None)
                     } else {
-                        Qwen35Kv::Delta(DeltaState::empty())
+                        HybridCache::Delta(DeltaState::empty())
                     }
                 })
                 .collect(),

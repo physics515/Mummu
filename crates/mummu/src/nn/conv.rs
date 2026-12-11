@@ -79,56 +79,93 @@ impl ShortConv {
         let xx = bcx.narrow(2, 2 * d, d);
         let bx = bb.mul(xx).swap_dims(1, 2); // input gate, channel-major [b, d, t]
 
-        let conv_out = if t > 1 {
-            state.as_ref().map_or_else(
-                // Fresh prefill: the padded depthwise Conv1d gives the full
-                // causal output.
-                || self.conv.forward(bx.clone()).narrow(2, 0, t), // [b, d, t]
-                // Continuation (a later prefill chunk, or a prompt after
-                // decode): the first K-1 positions' windows reach into the
-                // cached span. Convolve [cached | new] and take the outputs
-                // aligned to the new span — the uninterrupted conv exactly.
-                // (The fresh-start branch used to take every continuation
-                // too, convolving those positions against zero history —
-                // the same boundary bug found in qwen35's DeltaNet conv.)
-                |prev| {
-                    let ext = Tensor::cat(vec![prev.clone(), bx.clone()], 2);
-                    self.conv.forward(ext).narrow(2, kk - 1, t)
-                },
-            )
-        } else {
-            // Decode: weighted sum over the last K inputs = [cached (K-1), new (1)].
-            // Equivalent to the padded conv at the new position.
-            let window = state.as_ref().map_or_else(
-                || {
-                    let pad = Tensor::<3>::zeros([b, d, kk - 1], &bx.device());
-                    Tensor::cat(vec![pad, bx.clone()], 2)
-                },
-                |prev| Tensor::cat(vec![prev.clone(), bx.clone()], 2), // [b, d, K]
-            );
-            let kernel = self.conv.weight.val().reshape([1, d, kk]); // depthwise kernel
-            window.mul(kernel).sum_dim(2) // [b, d, 1]
-        };
-
-        // Roll the state forward: keep the last (K-1) gated inputs.
-        let new_state = {
-            let combined = match state {
-                Some(prev) => Tensor::cat(vec![prev.clone(), bx], 2),
-                None => bx,
-            };
-            let len = combined.dims()[2];
-            if len >= kk - 1 {
-                combined.narrow(2, len - (kk - 1), kk - 1)
-            } else {
-                let pad = Tensor::<3>::zeros([b, d, (kk - 1) - len], &combined.device());
-                Tensor::cat(vec![pad, combined], 2)
-            }
-        };
-        *state = Some(new_state);
+        let conv_out = causal_conv(&self.conv, bx, kk, state);
 
         let conv_out = conv_out.swap_dims(1, 2); // [b, t, d]
         self.out_proj.forward(cc.mul(conv_out)) // output gate + proj
     }
+}
+
+/// The depthwise causal conv over `x_cm` `[b, d, t]` (channel-major), with
+/// the rolling window `state` (`[b, d, K-1]`, the last `K-1` inputs) rolled
+/// forward by `t` columns. Returns `[b, d, t]`. `conv` must be the depthwise
+/// `Conv1d` with `K-1` explicit padding on both sides (outputs `0..t` of the
+/// padded conv are the causal alignment). Shared by [`ShortConv`] and the
+/// Gated `DeltaNet`.
+///
+/// # Panics
+///
+/// Panics if `kernel_len` is below 2.
+pub fn causal_conv(
+    conv: &Conv1d,
+    x_cm: Tensor<3>,
+    kernel_len: usize,
+    state: &mut ConvState,
+) -> Tensor<3> {
+    let kk = kernel_len;
+    assert!(kk >= 2, "causal_conv: kernel_len must be >= 2");
+    let [b, d, t] = x_cm.dims();
+    let device = x_cm.device();
+    let conv_out = if t > 1 {
+        state.as_ref().map_or_else(
+            // Fresh prefill: the padded depthwise Conv1d gives the full
+            // causal output.
+            || conv.forward(x_cm.clone()).narrow(2, 0, t),
+            // Continuation (a later prefill chunk, or a prompt after
+            // decode): the first K-1 positions' windows reach into the
+            // cached span. Convolve [cached | new] and take the outputs
+            // aligned to the new span — the uninterrupted conv exactly.
+            // (The fresh-start branch used to take every continuation too,
+            // convolving those positions against zero history — wrong at
+            // every chunk boundary.)
+            |prev| {
+                let ext = Tensor::cat(vec![prev.clone(), x_cm.clone()], 2);
+                conv.forward(ext).narrow(2, kk - 1, t)
+            },
+        )
+    } else {
+        // Decode: weighted sum over the last K inputs = [cached (K-1), new
+        // (1)], equivalent to the padded conv at the new position.
+        let window = state.as_ref().map_or_else(
+            || {
+                let pad = Tensor::<3>::zeros([b, d, kk - 1], &device);
+                Tensor::cat(vec![pad, x_cm.clone()], 2)
+            },
+            |prev| Tensor::cat(vec![prev.clone(), x_cm.clone()], 2),
+        );
+        let taps = conv.weight.val().reshape([1, d, kk]); // depthwise kernel
+        window.mul(taps).sum_dim(2) // [b, d, 1]
+    };
+    // Roll the state forward: keep the last (K-1) inputs.
+    *state = Some({
+        let combined = match state.take() {
+            Some(prev) => Tensor::cat(vec![prev, x_cm], 2),
+            None => x_cm,
+        };
+        let len = combined.dims()[2];
+        if len >= kk - 1 {
+            let tail = combined.narrow(2, len - (kk - 1), kk - 1);
+            // Copied into a buffer of its own (×1.0 is bit-exact for every
+            // value). A narrow is a view: kept as the state, it pinned the
+            // whole span's `[b, d, t]` input — 42 MB per DeltaNet layer at a
+            // 1024-token chunk, ~2 GiB across the 27B's 48 when every layer
+            // is on the card, from the first prefill chunk until decode
+            // replaced it (measured 2026-10-10). The clone is held across
+            // the multiply on purpose: a sole owner lets the backend compute
+            // in place, into the very buffer to drop.
+            if t > 1 {
+                let copy = tail.clone().mul_scalar(1.0);
+                drop(tail);
+                copy
+            } else {
+                tail
+            }
+        } else {
+            let pad = Tensor::<3>::zeros([b, d, (kk - 1) - len], &device);
+            Tensor::cat(vec![pad, combined], 2)
+        }
+    });
+    conv_out
 }
 
 #[cfg(test)]

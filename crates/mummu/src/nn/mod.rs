@@ -7,6 +7,7 @@
 
 mod attention;
 mod conv;
+pub mod gdn;
 mod linear;
 mod mlp;
 mod moe;
@@ -14,10 +15,13 @@ mod rope;
 pub mod static_kv;
 
 pub use attention::{
-    GqaAttention, GqaAttentionConfig, HeadShape, LayerKv, causal_mask, kv_append, kv_append_as,
+    GqaAttention, GqaAttentionConfig, HeadShape, LayerKv, PositionTables, causal_mask, kv_append, kv_append_as,
     kv_f16_enabled, repeat_kv,
 };
-pub use conv::{ConvState, ShortConv, ShortConvConfig};
+pub use conv::{ConvState, ShortConv, ShortConvConfig, causal_conv};
+pub use gdn::{
+    DeltaState, GatedDeltaNet, GatedDeltaNetConfig, GdnGate, GdnL2, HybridCache, gdn_l2_probe,
+};
 pub use linear::{linear, linear2};
 pub use mlp::{SwiGluMlp, SwiGluMlpConfig};
 pub mod hadamard;
@@ -32,9 +36,45 @@ pub use packed_gemv::{
 };
 pub use rope::{apply_rope, rope_tables, rotate_half};
 
+/// An `RMSNorm` over `dim` at epsilon `eps` — the one constructor every
+/// model's norms come from.
+#[must_use]
+pub fn rms_norm(dim: usize, eps: f64, device: &burn::tensor::Device) -> burn::nn::RmsNorm {
+    burn::nn::RmsNormConfig::new(dim)
+        .with_epsilon(eps)
+        .init(device)
+}
+
 /// Hard ceiling on `past + t` everywhere a sequence position is materialized.
 ///
 /// Nothing in the zoo has a longer trained context; a position beyond this is
 /// a caller bug (e.g. a decode loop that forgot its stop condition), not a
 /// workload.
 pub const MAX_CONTEXT_TOKENS: usize = 131_072;
+
+/// Debug: print a tensor's row-0 head under `MUMMU_LAYER_TRACE`.
+pub(crate) fn trace_tensor<const D: usize>(name: &str, t: &burn::tensor::Tensor<D>) {
+    if !layer_trace() {
+        return;
+    }
+    let dims = t.dims();
+    let v = t
+        .clone()
+        .into_data()
+        .convert::<f32>()
+        .try_to_vec::<f32>()
+        .unwrap_or_default();
+    let sum: f64 = v.iter().map(|&a| f64::from(a)).sum();
+    let last = dims[D - 1];
+    eprintln!(
+        "[layer-trace] {name}: dims={dims:?} sum={sum:.6} row0={:?} row0_tail={:?}",
+        &v[..v.len().min(4)],
+        &v[last.saturating_sub(3).min(v.len())..last.min(v.len())]
+    );
+}
+
+/// Per-layer residual dump (`MUMMU_LAYER_TRACE=1`) — debug only.
+pub(crate) fn layer_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MUMMU_LAYER_TRACE").is_ok())
+}
