@@ -834,9 +834,12 @@ const DEFAULT_CHUNK: usize = 64;
 /// Longest span an accelerator evaluates sequentially (launch arithmetic:
 /// even a partial chunk launches fewer kernels above it).
 const ACCEL_SEQ_MAX: usize = 4;
-/// Longest span the flex host evaluates sequentially (measured, see
-/// [`chunk_plan`]).
-const FLEX_SEQ_MAX: usize = 4;
+/// Longest span the flex host evaluates sequentially. Measured with
+/// `chunk_crossover_bench` (16 heads × 128, busy 2026-12-11 host): chunked
+/// beat sequential 3x at t = 3..6 (0.19 vs 0.55 ms at t = 3) and 2x at
+/// t = 64 (13 vs 28 ms), with noise-level reversals at t = 8/16 — the
+/// host's crossover is no later than the accelerator's, so the same 4.
+const FLEX_SEQ_MAX: usize = ACCEL_SEQ_MAX;
 
 /// The env debug overrides of [`chunk_plan`], read once per process:
 /// `(chunk, seq_max)`, where `chunk` is `None` when unset and `Some(None)`
