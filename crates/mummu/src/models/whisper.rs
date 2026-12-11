@@ -111,6 +111,8 @@ fn attn(d: usize, heads: usize, device: &Device) -> GqaAttention {
         bias: false,
         qk_norm_eps: None,
         qk_norm_projection: false,
+        output_gate: false,
+        out_bias: true,
     }
     .init(device);
     let lin = || LinearConfig::new(d, d).with_bias(true).init(device);
