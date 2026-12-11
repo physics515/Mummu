@@ -645,10 +645,15 @@ pub async fn generate_loop(
     Ok(Generated { ids: out, finish })
 }
 
-#[cfg(test)]
 thread_local! {
-    /// (drafted, kept) over this thread's speculative passes, for tests.
+    /// (drafted, kept) over this thread's speculative passes.
     pub(crate) static SPEC_STATS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// (drafted, kept) tokens over this thread's speculative passes since the
+/// last call; resets. The acceptance a bench or probe reports.
+pub fn take_spec_stats() -> (usize, usize) {
+    SPEC_STATS.with(|c| c.replace((0, 0)))
 }
 
 /// What emitting one accepted token decided.
@@ -848,7 +853,6 @@ pub async fn speculative_loop<M: crate::models::CausalLm + ?Sized>(
             continue;
         }
         let (kept, follow) = picker.verify(rows, p, &draft).await?;
-        #[cfg(test)]
         SPEC_STATS.with(|c| {
             let (d, k) = c.get();
             c.set((d + draft.len(), k + kept));
