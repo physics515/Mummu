@@ -47,6 +47,7 @@ pub mod import;
 pub mod manage;
 /// The overlay floor: ring-streamed layers with a three-state per-layer
 /// planner (resident / host / stream) and a capacity theorem (SPEC 5).
+pub mod onboard;
 pub mod overlay;
 /// Synchronous-dataflow model of the decode step: priced DAG, the maximum
 /// cycle ratio, and the T* period floor (SPEC 2).

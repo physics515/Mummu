@@ -1,0 +1,250 @@
+//! The one runner: walks a [`Graph`] in order over a slot arena, with
+//! per-node decode state ([`GraphCache`]), and is the [`CausalLm`] every
+//! onboarded model decodes through.
+
+use std::sync::atomic::Ordering;
+
+use burn::tensor::{Device, Int, Tensor, TensorData};
+
+use super::ir::{AttnKind, Block, Graph, Head, Modality, StateKind};
+use crate::models::CausalLm;
+use crate::nn::{ConvState, DeltaState, LayerKv, PositionTables, causal_mask, rope_tables};
+use crate::spec::SpecCache;
+
+/// One stateful node's decode state.
+pub enum NodeState {
+    Kv(LayerKv),
+    Delta(DeltaState),
+    Conv(ConvState),
+}
+
+impl NodeState {
+    fn fresh(kind: StateKind) -> Self {
+        match kind {
+            StateKind::Kv => Self::Kv(None),
+            StateKind::Delta => Self::Delta(DeltaState::empty()),
+            StateKind::Conv => Self::Conv(None),
+        }
+    }
+}
+
+/// Per-generation state of a [`Graph`], one entry per state index.
+pub struct GraphCache {
+    pub states: Vec<NodeState>,
+}
+
+impl SpecCache for GraphCache {
+    fn can_truncate(&self) -> bool {
+        self.states.iter().all(|s| matches!(s, NodeState::Kv(_)))
+    }
+
+    fn truncate_to(&mut self, len: usize) {
+        for s in &mut self.states {
+            if let NodeState::Kv(kv) = s
+                && let Some((k, v)) = kv.take()
+            {
+                let have = k.dims()[2];
+                *kv = Some(if have > len { (k.narrow(2, 0, len), v.narrow(2, 0, len)) } else { (k, v) });
+            }
+        }
+    }
+
+    fn snapshot(&self) -> Self {
+        Self {
+            states: self
+                .states
+                .iter()
+                .map(|s| match s {
+                    NodeState::Kv(kv) => NodeState::Kv(kv.clone()),
+                    NodeState::Conv(c) => NodeState::Conv(c.clone()),
+                    NodeState::Delta(d) => NodeState::Delta(DeltaState {
+                        conv: d.conv.clone(),
+                        state: d.state.clone(),
+                        host_conv: d.host_conv.clone(),
+                        host_state: d.host_state.clone(),
+                        middle: d.middle.clone(),
+                    }),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Position tables shared by every attention node with the same `RoPE`.
+struct Positions {
+    tables: Vec<((usize, u32), (Tensor<4>, Tensor<4>))>,
+    mask: Option<Tensor<4>>,
+}
+
+impl Positions {
+    fn get(&mut self, dim: usize, theta: f32, t: usize, past: usize, device: &Device) -> &(Tensor<4>, Tensor<4>) {
+        let key = (dim, theta.to_bits());
+        if let Some(i) = self.tables.iter().position(|(k, _)| *k == key) {
+            return &self.tables[i].1;
+        }
+        self.tables.push((key, rope_tables(t, past, dim, theta, device)));
+        &self.tables.last().expect("just pushed").1
+    }
+}
+
+/// What a run stops at.
+enum Until {
+    /// Through the head: logits.
+    Logits,
+    /// Up to (not including) the head: the final hidden state.
+    Hidden,
+}
+
+impl Graph {
+    /// A fresh cache for one generation.
+    #[must_use]
+    pub fn fresh_cache(&self) -> GraphCache {
+        GraphCache { states: self.state.iter().map(|k| NodeState::fresh(*k)).collect() }
+    }
+
+    fn embed_weight(&self) -> Tensor<2> {
+        self.nodes
+            .iter()
+            .find_map(|n| match &n.block {
+                Block::Embed(e) => Some(e.weight.val()),
+                _ => None,
+            })
+            .expect("a tied head needs an Embed node")
+    }
+
+    fn run(
+        &self,
+        ids: &[u32],
+        past: usize,
+        cache: &mut GraphCache,
+        device: &Device,
+        until: &Until,
+    ) -> Result<Tensor<2>, Tensor<3>> {
+        let t = ids.len();
+        assert!(t >= 1, "onboard graph: need at least one token");
+        assert_eq!(cache.states.len(), self.state.len(), "onboard graph: cache from another graph");
+        let mut slots: Vec<Option<Tensor<3>>> = vec![None; self.num_slots];
+        let mut pos = Positions {
+            tables: Vec::new(),
+            // A single-token step attends to every cached key: no mask.
+            mask: (t > 1).then(|| causal_mask(t, past, device)),
+        };
+        let moe_on = self.moe_on.load(Ordering::Relaxed);
+        let mut last = 0;
+        for n in &self.nodes {
+            let mut arg = |k: usize| -> Tensor<3> {
+                let s = n.inputs[k];
+                if n.take[k] {
+                    slots[s].take().expect("slot written")
+                } else {
+                    slots[s].clone().expect("slot written")
+                }
+            };
+            let y = match &n.block {
+                Block::Embed(e) => {
+                    let ids32: Vec<i32> =
+                        ids.iter().map(|&i| i32::try_from(i).expect("token id fits i32")).collect();
+                    let input = Tensor::<1, Int>::from_data(
+                        TensorData::new(ids32, [t]),
+                        (device, crate::backend::int_dtype(device)),
+                    )
+                    .reshape([1, t]);
+                    e.forward(input)
+                }
+                Block::RmsNorm(m) => m.forward(arg(0)),
+                Block::LayerNorm(m) => m.forward(arg(0)),
+                Block::Linear(l) => crate::nn::linear(l, arg(0)),
+                Block::Attn { attn, kind, shape, rope, state, .. } => match kind {
+                    AttnKind::Causal => {
+                        let r = rope.expect("causal attention carries its RoPE");
+                        let (cos, sin) = pos.get(r.dim, r.theta, t, past, device).clone();
+                        let NodeState::Kv(kv) = &mut cache.states[*state] else { unreachable!("checked by finalize") };
+                        attn.forward_folded(
+                            arg(0),
+                            *shape,
+                            &PositionTables { cos: &cos, sin: &sin, mask: pos.mask.as_ref() },
+                            kv,
+                            None,
+                        )
+                    }
+                    AttnKind::Bidirectional => attn.forward_bidirectional(arg(0), *shape, None),
+                },
+                Block::Delta { net, cfg, state } => {
+                    let NodeState::Delta(d) = &mut cache.states[*state] else { unreachable!("checked by finalize") };
+                    net.forward(arg(0), cfg, d, None)
+                }
+                Block::ShortConv { conv, kernel, state } => {
+                    let NodeState::Conv(c) = &mut cache.states[*state] else { unreachable!("checked by finalize") };
+                    conv.forward(arg(0), *kernel, c)
+                }
+                Block::Ffn { dense, part } => match dense {
+                    Some(m) if !(moe_on && part.is_some()) => m.forward(arg(0)),
+                    _ => {
+                        let p = part.as_ref().expect("an FFN node holds a dense block or a partition");
+                        let x = arg(0);
+                        let [b, tt, h] = x.dims();
+                        let xt = x.reshape([b * tt, h]);
+                        p.pool.lookahead_dense(p.layer, &xt, device);
+                        p.pool
+                            .run_dense(p.layer, xt, None)
+                            .expect("a partitioned FFN has clusters")
+                            .reshape([b, tt, h])
+                    }
+                },
+                Block::Moe { ffn, top_k, norm_topk_prob, pool } => {
+                    ffn.forward(arg(0), *top_k, *norm_topk_prob, pool.as_ref().map(|(p, l)| (&**p, *l)))
+                }
+                Block::Add => arg(0).add(arg(1)),
+                Block::Mul => arg(0).mul(arg(1)),
+                Block::Head(head) => {
+                    let x = arg(0);
+                    if matches!(until, Until::Hidden) {
+                        return Err(x);
+                    }
+                    let rows = crate::models::logit_rows(x, self.hidden);
+                    return Ok(match head {
+                        Head::Linear(l) => crate::nn::linear2(l, rows),
+                        Head::Tied => rows.matmul(self.embed_weight().swap_dims(0, 1)),
+                    });
+                }
+                Block::Conv1d(_) | Block::ConvT1d(_) => {
+                    unimplemented!("Conv1d/ConvT1d lower onto the shared nn conv (claude/onboard-conv)")
+                }
+                Block::Lstm { .. } => unimplemented!("Lstm is a distillation reference, not a run target"),
+            };
+            slots[n.output] = Some(y);
+            last = n.output;
+        }
+        Err(slots[last].take().expect("graph wrote its last slot"))
+    }
+
+    /// The final hidden state of every new position, `[1, t, hidden]` (what
+    /// the head reads; what an embedder pools).
+    ///
+    /// # Panics
+    /// Empty `ids`, or a cache from another graph.
+    pub fn hidden(&self, ids: &[u32], past: usize, cache: &mut GraphCache, device: &Device) -> Tensor<3> {
+        match self.run(ids, past, cache, device, &Until::Hidden) {
+            Err(h) => h,
+            Ok(_) => unreachable!("Until::Hidden never returns logits"),
+        }
+    }
+}
+
+impl CausalLm for Graph {
+    type Cache = GraphCache;
+
+    fn new_cache(&self) -> Self::Cache {
+        self.fresh_cache()
+    }
+
+    fn forward(&self, new_ids: &[u32], past: usize, cache: &mut Self::Cache, device: &Device) -> Tensor<2> {
+        debug_assert_eq!(self.modality, Modality::CausalLm);
+        self.run(new_ids, past, cache, device, &Until::Logits)
+            .expect("a causal-LM graph ends in a Head")
+    }
+
+    fn is_eos(&self, id: u32) -> bool {
+        self.eos.contains(&id)
+    }
+}

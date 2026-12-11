@@ -1,0 +1,321 @@
+//! The block IR: a [`Graph`] of [`Node`]s over the canonical shared blocks
+//! in [`crate::nn`]. Every node owns the `nn` module it runs (the very
+//! module the per-family loader built, moved in — no second weight copy)
+//! and records where it came from ([`Origin`]).
+//!
+//! Values flow through numbered [`Slot`]s (`[b, t, d]` tensors). A node
+//! reads its input slots and writes one output slot; [`Graph::finalize`]
+//! works out, per input, whether the read is the slot's last before it is
+//! overwritten, so the runner MOVES the tensor instead of cloning it (a
+//! uniquely held tensor lets the backend reuse its buffer — the same
+//! ownership the hand-written forwards had).
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use burn::nn::{Embedding, LayerNorm, Linear, RmsNorm};
+
+use crate::nn::{
+    ExpertPool, GatedDeltaNet, GatedDeltaNetConfig, GqaAttention, HeadShape, MoeFfn, ShortConv,
+    SwiGluMlp,
+};
+
+/// A value slot index.
+pub type Slot = usize;
+
+/// How a node's weights relate to the checkpoint's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Origin {
+    /// The checkpoint's own op (or an algebraic identity of it).
+    Exact,
+    /// Trained to imitate the original op; `score` is the gate's
+    /// similarity (1.0 = indistinguishable on the gate's samples).
+    Distilled { score: f32 },
+    /// A dense op split into experts/clusters; `score` as above.
+    Partitioned { score: f32 },
+}
+
+/// Rotary position embedding of an attention node.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rope {
+    /// Rotated width per head (`head_dim` unless partial `RoPE`).
+    pub dim: usize,
+    pub theta: f32,
+}
+
+/// Which attention the node runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttnKind {
+    /// Causal self-attention with a KV cache (decoders).
+    Causal,
+    /// Full bidirectional, no cache, no `RoPE` (encoders).
+    Bidirectional,
+}
+
+/// The dense→experts split of an FFN node (see [`super::moe`]).
+pub struct PartFfn {
+    pub pool: Arc<ExpertPool>,
+    /// This FFN's row in `pool`.
+    pub layer: usize,
+}
+
+/// Conv parameters of the (pending) shared conv lowering — another branch
+/// builds `nn::conv`'s shifted-GEMM `Conv1d`; this records the op only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConvSpec {
+    pub in_ch: usize,
+    pub out_ch: usize,
+    pub kernel: usize,
+    pub stride: usize,
+    pub dilation: usize,
+    pub groups: usize,
+    pub padding: usize,
+    pub causal: bool,
+}
+
+/// Recurrence direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dir {
+    Fwd,
+    Bwd,
+    Bi,
+}
+
+/// One canonical block.
+pub enum Block {
+    /// Token ids → `[1, t, hidden]` (the graph's input).
+    Embed(Embedding),
+    RmsNorm(RmsNorm),
+    LayerNorm(LayerNorm),
+    Linear(Linear),
+    /// GQA attention. `output_gate` is read off the loaded `q_proj` width
+    /// by the block itself; it is recorded here for the graph's reader.
+    Attn {
+        attn: GqaAttention,
+        kind: AttnKind,
+        shape: HeadShape,
+        rope: Option<Rope>,
+        output_gate: bool,
+        /// Index into the cache's per-node state.
+        state: usize,
+    },
+    Delta {
+        net: GatedDeltaNet,
+        cfg: GatedDeltaNetConfig,
+        state: usize,
+    },
+    ShortConv {
+        conv: ShortConv,
+        kernel: usize,
+        state: usize,
+    },
+    /// Dense `SwiGLU`, optionally with its experts split ([`PartFfn`]):
+    /// which of the two runs is the graph's `moe_on` switch. Onboarding
+    /// drops the loser once [`crate::auto`] has chosen.
+    Ffn {
+        dense: Option<SwiGluMlp>,
+        part: Option<PartFfn>,
+    },
+    /// A native mixture of experts.
+    Moe {
+        ffn: MoeFfn,
+        top_k: usize,
+        norm_topk_prob: bool,
+        pool: Option<(Arc<ExpertPool>, usize)>,
+    },
+    Add,
+    Mul,
+    /// The lm head over the last (or every, under `logit_rows`) position:
+    /// the graph's output, `[rows, vocab]`.
+    Head(Head),
+    /// Pending: the shared `Conv1d` (shifted GEMM) — `nn::conv` on
+    /// `claude/onboard-conv`.
+    Conv1d(ConvSpec),
+    /// Pending: transposed conv, lowered to a polyphase `Conv1d` set.
+    ConvT1d(ConvSpec),
+    /// Reference-only LSTM: a distillation source, never a run target.
+    Lstm { dir: Dir, hidden: usize },
+}
+
+/// The lm head.
+pub enum Head {
+    Linear(Linear),
+    /// Tied to the graph's [`Block::Embed`] weight.
+    Tied,
+}
+
+impl Block {
+    /// Short name (graph dumps, errors).
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Embed(_) => "embed",
+            Self::RmsNorm(_) => "rms_norm",
+            Self::LayerNorm(_) => "layer_norm",
+            Self::Linear(_) => "linear",
+            Self::Attn { .. } => "attn",
+            Self::Delta { .. } => "delta",
+            Self::ShortConv { .. } => "short_conv",
+            Self::Ffn { .. } => "ffn",
+            Self::Moe { .. } => "moe",
+            Self::Add => "add",
+            Self::Mul => "mul",
+            Self::Head(_) => "head",
+            Self::Conv1d(_) => "conv1d",
+            Self::ConvT1d(_) => "conv_t1d",
+            Self::Lstm { .. } => "lstm",
+        }
+    }
+
+    /// The per-generation state this block carries, if any.
+    #[must_use]
+    pub const fn state(&self) -> Option<(usize, StateKind)> {
+        match self {
+            Self::Attn { kind: AttnKind::Causal, state, .. } => Some((*state, StateKind::Kv)),
+            Self::Delta { state, .. } => Some((*state, StateKind::Delta)),
+            Self::ShortConv { state, .. } => Some((*state, StateKind::Conv)),
+            _ => None,
+        }
+    }
+}
+
+/// What a stateful node keeps between forwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateKind {
+    Kv,
+    Delta,
+    Conv,
+}
+
+/// One graph node.
+pub struct Node {
+    pub block: Block,
+    pub inputs: Vec<Slot>,
+    /// Per input: move it out of its slot (last read) instead of cloning.
+    pub take: Vec<bool>,
+    pub output: Slot,
+    pub origin: Origin,
+}
+
+/// What a graph consumes and produces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Modality {
+    /// Token ids in, next-token logits out.
+    CausalLm,
+}
+
+/// A whole model.
+pub struct Graph {
+    pub nodes: Vec<Node>,
+    pub num_slots: usize,
+    /// One entry per state index the nodes name.
+    pub state: Vec<StateKind>,
+    pub modality: Modality,
+    pub hidden: usize,
+    pub vocab: usize,
+    pub eos: Vec<u32>,
+    /// FFN nodes run their [`PartFfn`] (when they have one) instead of the
+    /// dense block — the dense→MoE knob.
+    pub moe_on: Arc<AtomicBool>,
+}
+
+impl Graph {
+    /// An empty graph.
+    #[must_use]
+    pub fn new(modality: Modality, hidden: usize, vocab: usize, eos: Vec<u32>) -> Self {
+        Self {
+            nodes: Vec::new(),
+            num_slots: 0,
+            state: Vec::new(),
+            modality,
+            hidden,
+            vocab,
+            eos,
+            moe_on: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// A fresh state index of `kind`.
+    pub fn new_state(&mut self, kind: StateKind) -> usize {
+        self.state.push(kind);
+        self.state.len() - 1
+    }
+
+    /// Append a node; returns its index.
+    pub fn push(&mut self, block: Block, inputs: &[Slot], output: Slot, origin: Origin) -> usize {
+        self.num_slots = self
+            .num_slots
+            .max(output + 1)
+            .max(inputs.iter().max().map_or(0, |m| m + 1));
+        self.nodes.push(Node {
+            block,
+            take: vec![false; inputs.len()],
+            inputs: inputs.to_vec(),
+            output,
+            origin,
+        });
+        self.nodes.len() - 1
+    }
+
+    /// Compute the move-vs-clone flags and check the graph is runnable:
+    /// every input slot is written before it is read, state indices are in
+    /// range and of the kind their node needs.
+    ///
+    /// # Errors
+    /// The first violation found.
+    pub fn finalize(&mut self) -> Result<(), String> {
+        let mut written = vec![false; self.num_slots];
+        for (i, n) in self.nodes.iter().enumerate() {
+            for &s in &n.inputs {
+                if !written[s] {
+                    return Err(format!("node {i} ({}) reads slot {s} before any write", n.block.name()));
+                }
+            }
+            if let Some((idx, kind)) = n.block.state()
+                && self.state.get(idx) != Some(&kind)
+            {
+                return Err(format!("node {i} ({}) names state {idx} of the wrong kind", n.block.name()));
+            }
+            written[n.output] = true;
+        }
+        // Backward pass: a read is the last one when no later node reads
+        // the slot before a later node overwrites it (or the graph ends).
+        let mut live = vec![false; self.num_slots];
+        for n in self.nodes.iter_mut().rev() {
+            live[n.output] = false;
+            for (k, &s) in n.inputs.iter().enumerate() {
+                // Reading the same slot twice in one node: only the last
+                // occurrence may move.
+                let again = n.inputs[k + 1..].contains(&s);
+                n.take[k] = !live[s] && !again;
+            }
+            for &s in &n.inputs {
+                live[s] = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// One line per node — for logs and tests.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        let mut out = String::new();
+        for (i, n) in self.nodes.iter().enumerate() {
+            use std::fmt::Write;
+            let _ = writeln!(out, "{i:4} {:<10} {:?} -> {} {:?}", n.block.name(), n.inputs, n.output, n.origin);
+        }
+        out
+    }
+
+    /// Indices of the FFN nodes, in order (their ordinal is the
+    /// partition's layer index).
+    #[must_use]
+    pub fn ffn_nodes(&self) -> Vec<usize> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| matches!(n.block, Block::Ffn { .. }))
+            .map(|(i, _)| i)
+            .collect()
+    }
+}

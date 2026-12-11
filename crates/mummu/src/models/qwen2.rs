@@ -449,6 +449,30 @@ pub fn load_from_gguf(path: &Path, device: &Device) -> Result<LoadedQwen2, Impor
     })
 }
 
+/// A random-weight toy (`intermediate` wide FFN), for tests elsewhere in
+/// the crate.
+#[cfg(test)]
+pub(crate) fn toy_for_tests(intermediate: usize, device: &Device) -> LoadedQwen2 {
+    let config = Qwen2Config {
+        vocab_size: 64,
+        hidden_size: 16,
+        intermediate_size: intermediate,
+        num_hidden_layers: 2,
+        num_attention_heads: 4,
+        num_key_value_heads: 2,
+        head_dim: 4,
+        rms_norm_eps: 1e-6,
+        rope_theta: 1e4,
+        rope_scaling: None,
+        max_position_embeddings: Some(512),
+        sliding_window: None,
+        use_sliding_window: false,
+        tie_word_embeddings: true,
+        eos_token_id: EosIds::None,
+    };
+    LoadedQwen2 { model: build(&config, device), config, tokenizer_config: None }
+}
+
 impl CausalLm for LoadedQwen2 {
     type Cache = Vec<LayerKv>;
 
