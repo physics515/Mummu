@@ -14,11 +14,12 @@ mod linear;
 mod mlp;
 mod moe;
 mod norm;
+pub mod onboard;
 mod rope;
 pub mod static_kv;
 
 pub use attention::{
-    GqaAttention, GqaAttentionConfig, HeadShape, LayerKv, PositionTables, causal_mask, kv_append, kv_append_as,
+    GqaAttention, GqaAttentionConfig, HeadShape, attend_bidirectional, LayerKv, PositionTables, causal_mask, kv_append, kv_append_as,
     kv_f16_enabled, repeat_kv,
 };
 pub use conv::{
@@ -36,7 +37,8 @@ pub mod moe_adapt;
 pub mod packed_gemv;
 pub mod refarith;
 pub use moe::{
-    DeviceExpert, ExpertExec, ExpertPool, ExpertWeights, MoeExperts, MoeFfn, Routing, SparseMoe,
+    DeviceExpert, ExpertExec, ExpertPool, ExpertWeights, MoeExperts, MoeFfn, Routing, SeqLayout, SeqState,
+    SparseMoe, seq_ungrouped,
     coverage_route,
     SparseMoeConfig, SparseMoePerExpert, StagedExpert, trace_layer, trace_us,
 };

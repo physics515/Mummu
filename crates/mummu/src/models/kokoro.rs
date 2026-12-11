@@ -45,7 +45,7 @@ use burn::nn::{LayerNorm, Linear};
 use burn::tensor::{Device, Int, Tensor, TensorData, activation};
 
 use crate::nn::{
-    GqaAttention, HeadShape, layer_norm_from, linear, linear2, linear_from, norm_last,
+    HeadShape, layer_norm_from, linear_from, norm_last, onboard,
 };
 
 /// Output sample rate.
@@ -180,15 +180,19 @@ impl Weights {
 
 /// A projection `{p}.weight` (`[out, in]`, transposed at load) + optional
 /// `{p}.bias`, run through the shared [`linear2`].
-fn load_lin(w: &mut Weights, p: &str) -> Res<Linear> {
+fn load_lin(w: &mut Weights, p: &str) -> Res<Lin> {
     let b = format!("{p}.bias");
     let bias = if w.has(&b) { Some(w.t1(&b)?) } else { None };
-    Ok(linear_from(w.mat_t(&format!("{p}.weight"))?, bias))
+    Ok(onboard::linear(linear_from(w.mat_t(&format!("{p}.weight"))?, bias), onboard::EXPERTS))
 }
 
+/// Every Kokoro layer runs on the shared expert path ([`onboard`]).
+type Lin = onboard::MoeLayer<Linear>;
+type Lstm = onboard::MoeLayer<BiLstm>;
+
 /// Kokoro's convs: the shared [`crate::nn::conv`] layers, loaded by prefix.
-type Conv = crate::nn::conv::Conv;
-type ConvT = crate::nn::conv::ConvT;
+type Conv = onboard::MoeLayer<crate::nn::conv::Conv>;
+type ConvT = onboard::MoeLayer<crate::nn::conv::ConvT>;
 
 trait ConvLoad: Sized {
     fn load(w: &mut Weights, p: &str, stride: usize, pad: usize, dil: usize) -> Res<Self>;
@@ -207,7 +211,7 @@ impl ConvLoad for Conv {
             .with_stride(stride)
             .with_dilation(dil)
             .with_pad(crate::nn::conv::Pad::Explicit(pad, pad));
-        Ok(Self::new(wt, bias, spec))
+        Ok(onboard::conv(crate::nn::conv::Conv::new(wt, bias, spec), onboard::EXPERTS))
     }
 
     fn fwd(&self, x: Tensor<3>) -> Tensor<3> {
@@ -224,7 +228,7 @@ impl ConvTLoad for ConvT {
     fn load(w: &mut Weights, p: &str, stride: usize, pad: usize, pad_out: usize, groups: usize) -> Res<Self> {
         let b = format!("{p}.bias");
         let bias = if w.has(&b) { Some(w.t1(&b)?) } else { None };
-        Ok(Self::new(w.conv_w(p)?, bias, stride, pad, pad_out, groups))
+        Ok(onboard::conv_t(crate::nn::conv::ConvT::new(w.conv_w(p)?, bias, stride, pad, pad_out, groups), onboard::EXPERTS))
     }
 
     fn fwd(&self, x: Tensor<3>) -> Tensor<3> {
@@ -242,15 +246,15 @@ fn load_ln(w: &mut Weights, p: &str, wname: &str, bname: &str, eps: f64) -> Res<
 }
 
 /// Style-conditioned affine: `fc(s)` → `(gamma, beta)`, each `[C]` as `[1, C]`.
-fn style_affine(fc: &Linear, s: &Tensor<2>) -> (Tensor<2>, Tensor<2>) {
-    let h = linear2(fc, s.clone()); // [1, 2C]
+fn style_affine(fc: &Lin, s: &Tensor<2>) -> (Tensor<2>, Tensor<2>) {
+    let h = fc.fwd2(s.clone()); // [1, 2C]
     let c = h.dims()[1] / 2;
     (h.clone().slice([0..1, 0..c]), h.slice([0..1, c..2 * c]))
 }
 
 /// `AdaIN1d`: instance norm over time (eps 1e-5; the checkpoint's affine is
 /// identity), then `(1 + gamma) * x + beta`. `x`: `[1, C, T]`.
-fn adain(fc: &Linear, x: Tensor<3>, s: &Tensor<2>) -> Tensor<3> {
+fn adain(fc: &Lin, x: Tensor<3>, s: &Tensor<2>) -> Tensor<3> {
     let (g, b) = style_affine(fc, s);
     let c = g.dims()[1];
     // Fold norm and affine into a per-channel scale and shift so the
@@ -263,7 +267,7 @@ fn adain(fc: &Linear, x: Tensor<3>, s: &Tensor<2>) -> Tensor<3> {
 }
 
 /// `AdaLayerNorm` over channels. `x`: `[T, C]`.
-fn ada_layer_norm(fc: &Linear, x: Tensor<2>, s: &Tensor<2>) -> Tensor<2> {
+fn ada_layer_norm(fc: &Lin, x: Tensor<2>, s: &Tensor<2>) -> Tensor<2> {
     let (g, b) = style_affine(fc, s);
     norm_last(x, 1e-5) * g.add_scalar(1.0) + b
 }
@@ -292,7 +296,7 @@ fn to_tc(x: Tensor<3>) -> Tensor<2> {
 }
 
 /// Bidirectional single-layer LSTM ([`BiLstm`]) from `{p}.weight_ih_l0`, … .
-fn load_lstm(w: &mut Weights, p: &str) -> Res<BiLstm> {
+fn load_lstm(w: &mut Weights, p: &str) -> Res<Lstm> {
     let f = w.mat_t(&format!("{p}.weight_ih_l0"))?;
     let r = w.mat_t(&format!("{p}.weight_ih_l0_reverse"))?;
     let hf = w.mat_t(&format!("{p}.weight_hh_l0"))?;
@@ -306,13 +310,13 @@ fn load_lstm(w: &mut Weights, p: &str) -> Res<BiLstm> {
     );
     let h = hf.dims()[0];
     let whh = Tensor::stack::<3>(vec![hf, hr], 0);
-    Ok(BiLstm::new(Tensor::cat(vec![f, r], 1), b, readback(whh)?, h))
+    Ok(onboard::lstm(BiLstm::new(Tensor::cat(vec![f, r], 1), b, readback(whh)?, h)))
 }
 
 /// StyleTTS2 `AdainResBlk1d`.
 struct AdainResBlk {
-    norm1: Linear,
-    norm2: Linear,
+    norm1: Lin,
+    norm2: Lin,
     conv1: Conv,
     conv2: Conv,
     conv1x1: Option<Conv>,
@@ -368,8 +372,8 @@ impl AdainResBlk {
 struct AdaInResBlock1 {
     convs1: Vec<Conv>,
     convs2: Vec<Conv>,
-    adain1: Vec<Linear>,
-    adain2: Vec<Linear>,
+    adain1: Vec<Lin>,
+    adain2: Vec<Lin>,
     alpha1: Vec<Tensor<3>>,
     alpha2: Vec<Tensor<3>>,
     /// Host copies of `alpha1`/`alpha2`, set with the int8 path.
@@ -540,8 +544,8 @@ impl AdaInResBlock1 {
         let alpha = self.alpha_host.as_ref().expect("int8 block");
         let mut xh = x.to_vec();
         let mut st = st.clone();
-        let affine = |fc: &Linear| {
-            let h = readback(linear2(fc, s.clone())).expect("style readback");
+        let affine = |fc: &Lin| {
+            let h = readback(fc.fwd2(s.clone())).expect("style readback");
             let n = h.len() / 2;
             (h[..n].to_vec(), h[n..].to_vec())
         };
@@ -699,12 +703,12 @@ struct Albert {
     pos: Tensor<2>,
     tok_type: Tensor<2>,
     emb_ln: LayerNorm,
-    mapping: Linear,
+    mapping: Lin,
     /// query/key/value + output `dense`, all biased.
-    attn: GqaAttention,
+    attn: [Lin; 4],
     attn_ln: LayerNorm,
-    ffn: Linear,
-    ffn_out: Linear,
+    ffn: Lin,
+    ffn_out: Lin,
     full_ln: LayerNorm,
     layers: usize,
     heads: usize,
@@ -723,14 +727,12 @@ impl Albert {
             tok_type: e2(w, "bert.embeddings.token_type_embeddings.weight")?,
             emb_ln: load_ln(w, "bert.embeddings.LayerNorm", "weight", "bias", 1e-12)?,
             mapping: load_lin(w, "bert.encoder.embedding_hidden_mapping_in")?,
-            attn: GqaAttention {
-                q_proj: load_lin(w, &format!("{l}.attention.query"))?,
-                k_proj: load_lin(w, &format!("{l}.attention.key"))?,
-                v_proj: load_lin(w, &format!("{l}.attention.value"))?,
-                o_proj: load_lin(w, &format!("{l}.attention.dense"))?,
-                q_norm: None,
-                k_norm: None,
-            },
+            attn: [
+                load_lin(w, &format!("{l}.attention.query"))?,
+                load_lin(w, &format!("{l}.attention.key"))?,
+                load_lin(w, &format!("{l}.attention.value"))?,
+                load_lin(w, &format!("{l}.attention.dense"))?,
+            ],
             attn_ln: load_ln(
                 w,
                 &format!("{l}.attention.LayerNorm"),
@@ -752,6 +754,13 @@ impl Albert {
         })
     }
 
+    /// Bidirectional self-attention, every projection an expert layer.
+    fn attention(&self, x: Tensor<3>, shape: HeadShape) -> Tensor<3> {
+        let [q, k, v, o] = &self.attn;
+        let ctx = crate::nn::attend_bidirectional(q.fwd3(x.clone()), k.fwd3(x.clone()), v.fwd3(x), shape, None);
+        o.fwd3(ctx)
+    }
+
     fn fwd(&self, ids: &Tensor<1, Int>) -> Tensor<2> {
         let n = ids.dims()[0];
         let e = self.word.clone().select(0, ids.clone())
@@ -760,7 +769,7 @@ impl Albert {
                 .tok_type
                 .clone()
                 .slice([0..1, 0..self.tok_type.dims()[1]]);
-        let mut x = linear2(&self.mapping, self.emb_ln.forward(e)).unsqueeze::<3>(); // [1, n, hid]
+        let mut x = self.mapping.fwd2(self.emb_ln.forward(e)).unsqueeze::<3>(); // [1, n, hid]
         let hid = x.dims()[2];
         let shape = HeadShape {
             num_heads: self.heads,
@@ -770,11 +779,8 @@ impl Albert {
         for _ in 0..self.layers {
             let a = self
                 .attn_ln
-                .forward(self.attn.forward_bidirectional(x.clone(), shape, None) + x);
-            let f = linear(
-                &self.ffn_out,
-                activation::gelu_approximate(linear(&self.ffn, a.clone())),
-            );
+                .forward(self.attention(x.clone(), shape) + x);
+            let f = self.ffn_out.fwd3(activation::gelu_approximate(self.ffn.fwd3(a.clone())));
             x = self.full_ln.forward(f + a);
         }
         x.reshape([n, hid])
@@ -782,11 +788,11 @@ impl Albert {
 }
 
 struct Predictor {
-    dur_lstms: Vec<BiLstm>,
-    dur_norms: Vec<Linear>,
-    lstm: BiLstm,
-    dur_proj: Linear,
-    shared: BiLstm,
+    dur_lstms: Vec<Lstm>,
+    dur_norms: Vec<Lin>,
+    lstm: Lstm,
+    dur_proj: Lin,
+    shared: Lstm,
     f0: Vec<AdainResBlk>,
     n: Vec<AdainResBlk>,
     f0_proj: Conv,
@@ -829,7 +835,7 @@ impl Predictor {
 struct TextEncoder {
     emb: Tensor<2>,
     convs: Vec<(Conv, LayerNorm)>,
-    lstm: BiLstm,
+    lstm: Lstm,
 }
 
 impl TextEncoder {
@@ -1271,7 +1277,7 @@ pub struct Timings {
 /// A loaded Kokoro-82M.
 pub struct Kokoro {
     bert: Albert,
-    bert_encoder: Linear,
+    bert_encoder: Lin,
     predictor: Predictor,
     text_encoder: TextEncoder,
     decoder: Decoder,
@@ -1800,7 +1806,7 @@ impl Kokoro {
         let t0 = std::time::Instant::now();
 
         // 1-2. PL-BERT → duration encoder → durations.
-        let d_en = linear2(&self.bert_encoder, self.bert.fwd(&ids_t)); // [n, 512]
+        let d_en = self.bert_encoder.fwd2(self.bert.fwd(&ids_t)); // [n, 512]
         let s_rep = s_pred.clone().expand([n, STYLE_HALF]);
         let mut x = Tensor::cat(vec![d_en, s_rep.clone()], 1);
         let p = &self.predictor;
@@ -1809,7 +1815,7 @@ impl Kokoro {
             x = Tensor::cat(vec![h, s_rep.clone()], 1);
         }
         let d = x; // [n, 640]
-        let logits = linear2(&p.dur_proj, p.lstm.fwd(d.clone())); // [n, 50]
+        let logits = p.dur_proj.fwd2(p.lstm.fwd(d.clone())); // [n, 50]
         let dur = activation::sigmoid(logits).sum_dim(1).div_scalar(speed);
         let durations: Vec<u32> = readback(dur)?
             .into_iter()
@@ -2081,8 +2087,8 @@ impl Kokoro {
             TensorData::new(style[..STYLE_HALF].to_vec(), [1, STYLE_HALF]),
             (&self.device, crate::backend::float_dtype(&self.device)),
         );
-        let aff = |fc: &Linear| -> Res<(Vec<f32>, Vec<f32>)> {
-            let h = readback(linear2(fc, s.clone()))?;
+        let aff = |fc: &Lin| -> Res<(Vec<f32>, Vec<f32>)> {
+            let h = readback(fc.fwd2(s.clone()))?;
             let n = h.len() / 2;
             Ok((h[..n].to_vec(), h[n..].to_vec()))
         };

@@ -20,11 +20,17 @@ use burn::tensor::{Tensor, TensorData};
 /// bias), already in step order; `whh`: `[H][4H]`. Returns `[T][H]`.
 #[must_use]
 pub fn lstm_dir(xw: &[f32], whh: &[f32], hh: usize) -> Vec<f32> {
+    lstm_dir_from(xw, whh, hh, None).0
+}
+
+/// [`lstm_dir`] from state `(h, c)` (zeros when `None`); also returns the
+/// final state, for a stream that continues in the next call.
+#[must_use]
+pub fn lstm_dir_from(xw: &[f32], whh: &[f32], hh: usize, init: Option<(Vec<f32>, Vec<f32>)>) -> (Vec<f32>, (Vec<f32>, Vec<f32>)) {
     let h4 = 4 * hh;
     let t = xw.len() / h4;
     let sig = |v: f32| 1.0 / (1.0 + (-v).exp());
-    let mut h = vec![0.0f32; hh];
-    let mut c = vec![0.0f32; hh];
+    let (mut h, mut c) = init.unwrap_or_else(|| (vec![0.0f32; hh], vec![0.0f32; hh]));
     let mut g = vec![0.0f32; h4];
     let mut out = vec![0.0f32; t * hh];
     for step in 0..t {
@@ -48,7 +54,7 @@ pub fn lstm_dir(xw: &[f32], whh: &[f32], hh: usize) -> Vec<f32> {
         }
         out[step * hh..(step + 1) * hh].copy_from_slice(&h);
     }
-    out
+    (out, (h, c))
 }
 
 fn host<const D: usize>(t: Tensor<D>) -> Vec<f32> {
@@ -112,6 +118,13 @@ impl BiLstm {
     #[must_use]
     pub fn new(wih: Tensor<2>, b: Tensor<1>, whh: Vec<f32>, h: usize) -> Self {
         Self { wih, b, whh, h, calib: None, stats: None, reduced: RwLock::new(None) }
+    }
+
+    /// The exact layer's weights: input projection `[in, 8H]` (forward |
+    /// reverse), bias `[8H]`, host recurrent weights `[2][H][4H]`, `H`.
+    #[must_use]
+    pub fn parts(&self) -> (Tensor<2>, Tensor<1>, &[f32], usize) {
+        (self.wih.clone(), self.b.clone(), &self.whh, self.h)
     }
 
     /// Hidden units per direction.
