@@ -127,6 +127,186 @@ pub fn speech_wer(pcm: &[f32], rate: u32, text: &str) -> Option<f64> {
     transcribe(&w, pcm, rate).ok().map(|t| wer(text, &t))
 }
 
+/// Character error rate of `hypothesis` against `reference`: Levenshtein
+/// distance over the characters of the [`normalize_words`] forms (words
+/// joined by one space) over the reference length. Finer than [`wer`]: a
+/// near-miss ("sheep" → "sheet") costs one character, not a word.
+#[must_use]
+pub fn cer(reference: &str, hypothesis: &str) -> f64 {
+    let r: Vec<char> = normalize_words(reference).join(" ").chars().collect();
+    let h: Vec<char> = normalize_words(hypothesis).join(" ").chars().collect();
+    if r.is_empty() {
+        return if h.is_empty() { 0.0 } else { 1.0 };
+    }
+    let mut prev: Vec<usize> = (0..=h.len()).collect();
+    for (i, rc) in r.iter().enumerate() {
+        let mut cur = vec![i + 1; h.len() + 1];
+        for (j, hc) in h.iter().enumerate() {
+            let sub = prev[j] + usize::from(rc != hc);
+            cur[j + 1] = sub.min(prev[j + 1] + 1).min(cur[j] + 1);
+        }
+        prev = cur;
+    }
+    prev[h.len()] as f64 / r.len() as f64
+}
+
+/// The speech evaluation set (`eval-speech.tsv`): `(text, Kokoro phoneme
+/// ids)` per line — minimal-pair word lists (no sentence context for the
+/// ASR's language model to lean on), tongue-twisters, rare proper nouns,
+/// numbers and dates, homophones, long sentences and one- or two-word
+/// clips. Disjoint from Kokoro's calibration sample. Ids are Kokoro v1.0
+/// vocab indices of misaki-style American IPA (Tang's lexicon).
+#[must_use]
+pub fn speech_set() -> Vec<(&'static str, Vec<u32>)> {
+    include_str!("eval-speech.tsv")
+        .lines()
+        .filter_map(|l| {
+            let (t, ids) = l.split_once('\t')?;
+            Some((t, ids.split_whitespace().filter_map(|v| v.parse().ok()).collect()))
+        })
+        .collect()
+}
+
+/// How intelligible one clip is, judged against a full-precision clip of
+/// the same text ([`speech_score`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpeechScore {
+    /// What the ASR heard.
+    pub heard: String,
+    /// [`wer`] against the intended text.
+    pub wer: f64,
+    /// [`cer`] against the intended text.
+    pub cer: f64,
+    /// Mean negative log-probability (nats/token, EOS included) of the
+    /// *full-precision clip's* transcript, teacher-forced on this clip: how
+    /// surprised the ASR is to hear what good audio says. Continuous, so it
+    /// moves before a single word flips.
+    pub nll: f64,
+}
+
+/// Largest acceptable rise in [`SpeechScore::cer`] (absolute).
+pub const SPEECH_MAX_CER_RISE: f64 = 0.03;
+/// Largest acceptable rise in [`SpeechScore::nll`] (nats/token).
+pub const SPEECH_MAX_NLL_RISE: f64 = 0.03;
+/// Largest acceptable rise in [`SpeechScore::wer`] (absolute).
+pub const SPEECH_MAX_WER_RISE: f64 = 0.05;
+
+fn hash_pcm(pcm: &[f32], rate: u32, extra: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    rate.hash(&mut h);
+    extra.hash(&mut h);
+    pcm.iter().for_each(|v| v.to_bits().hash(&mut h));
+    h.finish()
+}
+
+fn memo<T: Clone>(m: &OnceLock<Mutex<std::collections::HashMap<u64, T>>>, key: u64, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let m = m.get_or_init(Mutex::default);
+    if let Some(v) = m.lock().ok().and_then(|m| m.get(&key).cloned()) {
+        return Ok(v);
+    }
+    let v = f()?;
+    if let Ok(mut g) = m.lock() {
+        g.insert(key, v.clone());
+    }
+    Ok(v)
+}
+
+/// Mean negative log-probability of `transcript` teacher-forced on `pcm`
+/// (at `rate`; 16 kHz windows of ≤ 30 s — longer audio is cut into equal
+/// windows and `transcript` must then be the per-window transcripts joined
+/// by `\n`). Memoised.
+///
+/// # Errors
+/// Tokenising fails, or the window count doesn't match.
+pub fn forced_nll(w: &Whisper, pcm: &[f32], rate: u32, transcript: &str) -> Result<f64, String> {
+    static MEMO: OnceLock<Mutex<std::collections::HashMap<u64, f64>>> = OnceLock::new();
+    memo(&MEMO, hash_pcm(pcm, rate, transcript), || {
+        let x = whisper::resample(pcm, rate, whisper::SAMPLE_RATE);
+        let win = 30 * whisper::SAMPLE_RATE as usize;
+        let parts: Vec<&str> = transcript.split('\n').collect();
+        let chunks: Vec<&[f32]> = x.chunks(win).collect();
+        if parts.len() != chunks.len().max(1) {
+            return Err(format!("{} transcript windows for {} audio windows", parts.len(), chunks.len()));
+        }
+        let (mut sum, mut n) = (0f64, 0usize);
+        for (c, t) in chunks.iter().zip(&parts) {
+            let lp = w.force_logprobs(c, &w.text_ids(t)?);
+            sum -= lp.iter().map(|v| f64::from(*v)).sum::<f64>();
+            n += lp.len();
+        }
+        Ok(sum / n.max(1) as f64)
+    })
+}
+
+/// Per-window transcripts of `pcm` joined by `\n` (the form [`forced_nll`]
+/// takes). Memoised through [`transcribe`]'s windows.
+///
+/// # Errors
+/// Decoding fails.
+pub fn transcribe_windows(w: &Whisper, pcm: &[f32], rate: u32) -> Result<String, String> {
+    static MEMO: OnceLock<Mutex<std::collections::HashMap<u64, String>>> = OnceLock::new();
+    memo(&MEMO, hash_pcm(pcm, rate, "windows"), || {
+        let x = whisper::resample(pcm, rate, whisper::SAMPLE_RATE);
+        let win = 30 * whisper::SAMPLE_RATE as usize;
+        let mut parts = Vec::new();
+        for chunk in x.chunks(win) {
+            parts.push(w.transcribe(chunk)?);
+        }
+        if parts.is_empty() {
+            parts.push(String::new());
+        }
+        Ok(parts.join("\n"))
+    })
+}
+
+/// Score `pcm` (meant to say `text`) against `base`, a full-precision clip
+/// of the same text at the same rate: [`SpeechScore`] of `pcm`, where the
+/// forced transcript is `base`'s own.
+///
+/// # Errors
+/// Decoding or tokenising fails.
+pub fn speech_score(w: &Whisper, pcm: &[f32], base: &[f32], rate: u32, text: &str) -> Result<SpeechScore, String> {
+    let said = transcribe_windows(w, base, rate)?;
+    let heard = transcribe_windows(w, pcm, rate)?;
+    // `base`'s transcript is forced window by window; with a different
+    // window count (very different lengths) the clip's own is the fallback.
+    let n = |x: &[f32]| whisper::resample(x, rate, whisper::SAMPLE_RATE).len().div_ceil(30 * whisper::SAMPLE_RATE as usize);
+    let nll = forced_nll(w, pcm, rate, if n(pcm) == n(base) { &said } else { &heard })?;
+    let flat = heard.replace('\n', " ");
+    Ok(SpeechScore { wer: wer(text, &flat), cer: cer(text, &flat), nll, heard: flat })
+}
+
+/// Normalised intelligibility distance of `pcm` from `base` (both meant to
+/// say `text`, full precision `base`): the largest of the rises in WER,
+/// CER and forced NLL over `base`'s own, each over its limit
+/// ([`SPEECH_MAX_WER_RISE`], [`SPEECH_MAX_CER_RISE`],
+/// [`SPEECH_MAX_NLL_RISE`]). ≤ 1 is acceptable. `None` without an [`asr`]
+/// or when decoding fails.
+#[must_use]
+pub fn speech_distance(pcm: &[f32], base: &[f32], rate: u32, text: &str) -> Option<f64> {
+    let w = asr()?;
+    let got = speech_score(&w, pcm, base, rate, text).ok()?;
+    let reference = speech_score(&w, base, base, rate, text).ok()?;
+    let d = speech_rise(&got, &reference);
+    if std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace") {
+        eprintln!(
+            "mummu::eval: WER {:.3} CER {:.3} NLL {:.3} vs full precision {:.3} / {:.3} / {:.3} -> {d:.2}",
+            got.wer, got.cer, got.nll, reference.wer, reference.cer, reference.nll
+        );
+    }
+    Some(d)
+}
+
+/// [`speech_distance`] from two scores: the worst normalised rise.
+#[must_use]
+pub fn speech_rise(got: &SpeechScore, base: &SpeechScore) -> f64 {
+    ((got.wer - base.wer) / SPEECH_MAX_WER_RISE)
+        .max((got.cer - base.cer) / SPEECH_MAX_CER_RISE)
+        .max((got.nll - base.nll) / SPEECH_MAX_NLL_RISE)
+        .max(0.0)
+}
+
 /// One LM task probe: a prompt and the answer its greedy completion must
 /// start with (compared as [`normalize_words`]).
 #[derive(Debug, Clone, Copy)]
@@ -211,6 +391,34 @@ mod tests {
         assert!((wer("don't stop", "dont stop")).abs() < 1e-12);
         assert!((wer("a b c d", "") - 1.0).abs() < 1e-12);
         assert!(wer("", "").abs() < 1e-12);
+    }
+
+    #[test]
+    fn cer_counts_characters() {
+        assert!(cer("Ship, sheep.", "ship sheep").abs() < 1e-12);
+        assert!((cer("sheep", "sheet") - 0.2).abs() < 1e-12);
+        assert!((cer("ab", "") - 1.0).abs() < 1e-12);
+        assert!(cer("", "").abs() < 1e-12);
+    }
+
+    #[test]
+    fn speech_set_is_disjoint_from_calibration() {
+        let set = speech_set();
+        assert!((30..=50).contains(&set.len()), "{} items", set.len());
+        assert!(set.iter().all(|(t, ids)| !t.is_empty() && !ids.is_empty() && ids.len() <= 510));
+        for s in crate::models::kokoro::SAMPLE_TEXT {
+            assert!(set.iter().all(|(t, _)| *t != s));
+        }
+    }
+
+    #[test]
+    fn speech_rise_takes_the_worst_margin() {
+        let s = |wer, cer, nll| SpeechScore { heard: String::new(), wer, cer, nll };
+        let base = s(0.1, 0.05, 0.3);
+        assert!(speech_rise(&base, &base).abs() < 1e-12);
+        assert!(speech_rise(&s(0.0, 0.0, 0.0), &base).abs() < 1e-12);
+        assert!((speech_rise(&s(0.1, 0.05, 0.3 + SPEECH_MAX_NLL_RISE * 2.0), &base) - 2.0).abs() < 1e-9);
+        assert!((speech_rise(&s(0.1 + SPEECH_MAX_WER_RISE, 0.05, 0.3), &base) - 1.0).abs() < 1e-9);
     }
 
     #[test]

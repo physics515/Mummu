@@ -244,6 +244,38 @@ impl Whisper {
     /// Greedy token ids (no prompt, no EOS).
     #[must_use]
     pub fn transcribe_ids(&self, pcm: &[f32], max_tokens: usize) -> Vec<u32> {
+        self.decode(pcm, None, max_tokens).0
+    }
+
+    /// Greedy transcript of 16 kHz mono `pcm` (≤ 30 s) with each emitted
+    /// token's log-probability (full softmax), EOS included last.
+    ///
+    /// # Errors
+    /// Token decoding fails.
+    pub fn transcribe_scored(&self, pcm: &[f32]) -> Result<(String, Vec<f32>), String> {
+        let (ids, lp) = self.decode(pcm, None, 128);
+        let t = self.tokenizer.decode(&ids, true).map_err(|e| e.to_string())?;
+        Ok((t.trim().to_string(), lp))
+    }
+
+    /// Text tokens of `text` as a transcript (leading space, no specials).
+    ///
+    /// # Errors
+    /// Tokenising fails.
+    pub fn text_ids(&self, text: &str) -> Result<Vec<u32>, String> {
+        let enc = self.tokenizer.encode(format!(" {}", text.trim()), false).map_err(|e| e.to_string())?;
+        Ok(enc.get_ids().to_vec())
+    }
+
+    /// Teacher-forced log-probabilities of `ids` (then EOS) as the
+    /// transcript of 16 kHz `pcm` (≤ 30 s): `ids.len() + 1` values.
+    #[must_use]
+    pub fn force_logprobs(&self, pcm: &[f32], ids: &[u32]) -> Vec<f32> {
+        self.decode(pcm, Some(ids), ids.len() + 1).1
+    }
+
+    /// Decode greedily, or along `force` (then EOS): `(ids, log-probs)`.
+    fn decode(&self, pcm: &[f32], force: Option<&[u32]>, max_tokens: usize) -> (Vec<u32>, Vec<f32>) {
         let enc = self.encode(pcm);
         let c = &self.config;
         let shape = self.shape(c.decoder_attention_heads);
@@ -271,10 +303,11 @@ impl Whisper {
         let mut cache: Vec<LayerKv> = vec![None; d.layers.len()];
         let head = d.embed_tokens.weight.val().transpose(); // [d, vocab]
         let mut out: Vec<u32> = Vec::new();
+        let mut lps: Vec<f32> = Vec::new();
         let mut new = prompt.clone();
         let mut past = 0usize;
         let limit = max_tokens.min(c.max_target_positions.saturating_sub(prompt.len()));
-        while out.len() < limit {
+        while lps.len() < limit {
             let t = new.len();
             let ids: Vec<i32> = new.iter().map(|&i| i as i32).collect();
             let ids = Tensor::<1, burn::tensor::Int>::from_data(
@@ -305,15 +338,26 @@ impl Whisper {
             let last = x.slice([0..1, t - 1..t, 0..dm]).reshape([1, dm]);
             let logits = f32s(last.matmul(head.clone()));
             past += t;
-            let id = pick(&logits, c, out.is_empty());
+            let id = match force {
+                Some(f) => f.get(out.len()).copied().unwrap_or(c.eos_token_id),
+                None => pick(&logits, c, out.is_empty()),
+            };
+            lps.push(log_softmax_at(&logits, id as usize));
             if id == c.eos_token_id {
                 break;
             }
             out.push(id);
             new = vec![id];
         }
-        out
+        (out, lps)
     }
+}
+
+/// `log softmax(logits)[i]`.
+fn log_softmax_at(logits: &[f32], i: usize) -> f32 {
+    let m = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let z: f64 = logits.iter().map(|v| f64::from(v - m).exp()).sum();
+    (f64::from(logits.get(i).copied().unwrap_or(f32::NEG_INFINITY) - m) - z.ln()) as f32
 }
 
 fn mlp(l: &Block, x: Tensor<3>) -> Tensor<3> {
