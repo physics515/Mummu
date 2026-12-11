@@ -59,7 +59,7 @@ pub enum Output {
 }
 
 /// Largest acceptable rise in speech word error rate (absolute, 5 points).
-pub const AUDIO_MAX_WER_RISE: f64 = 0.05;
+pub const AUDIO_MAX_WER_RISE: f64 = crate::eval::SPEECH_MAX_WER_RISE;
 
 /// Largest acceptable drop in correctly answered task probes.
 pub const TASK_MAX_DROP: usize = 1;
@@ -123,22 +123,21 @@ impl Output {
 /// log-spectral distance.
 fn audio_distance(items: &[(&Vec<f32>, &Vec<f32>, Option<&str>)], rate: u32) -> f64 {
     let trace = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace");
-    let asr = crate::eval::asr();
-    let mut worst = 0.0f64;
+    // Speech scores are judged on their mean (one clip's ASR score is
+    // noisy); spectral distance on the worst clip.
+    let (mut speech, mut n_speech, mut worst) = (0.0f64, 0usize, 0.0f64);
     let mut notes = Vec::new();
     for (a, b, text) in items {
-        let by_wer = text.zip(asr.as_ref()).and_then(|(t, w)| {
-            let got = crate::eval::wer(t, &crate::eval::transcribe(w, a, rate).ok()?);
-            let base = crate::eval::wer(t, &crate::eval::transcribe(w, b, rate).ok()?);
-            Some((got, base))
-        });
-        let d = match by_wer {
-            Some((got, base)) => {
-                let w = (got - base).max(0.0) / AUDIO_MAX_WER_RISE;
+        // Intelligibility (WER, CER and the ASR's surprise at the
+        // full-precision transcript, each a margin over full precision).
+        let d = match text.and_then(|t| crate::eval::speech_distance(a, b, rate, t)) {
+            Some(d) => {
                 if trace {
-                    notes.push(format!("WER {got:.2}/{base:.2}"));
+                    notes.push(format!("speech {d:.2}"));
                 }
-                w
+                speech += d;
+                n_speech += 1;
+                continue;
             }
             None => {
                 let l = log_spectral_distance(a, b, rate);
@@ -152,6 +151,9 @@ fn audio_distance(items: &[(&Vec<f32>, &Vec<f32>, Option<&str>)], rate: u32) -> 
     }
     if trace {
         eprintln!("mummu::auto: audio per clip (optimised/full precision): {}", notes.join(", "));
+    }
+    if n_speech > 0 {
+        worst = worst.max(speech / n_speech as f64);
     }
     worst
 }

@@ -75,7 +75,6 @@ pub mod pack;
 pub mod persist;
 pub mod partition;
 pub mod plan;
-pub mod postfilter;
 pub mod prof;
 /// Structured load progress — what a progress bar reads instead of scraping
 /// the loader's once-per-15-seconds log line (SPEC: see the module header).
