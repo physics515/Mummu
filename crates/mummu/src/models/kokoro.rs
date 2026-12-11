@@ -36,7 +36,11 @@ use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::path::Path;
 
-use crate::flex::conv_i8::Moments;
+use crate::flex::conv_i8::{LANE, Moments, Plan};
+use crate::nn::conv_moe::{ConvMoe, ConvMoeCalib, ConvMoeSpec, FrameGate, Teal, dilate, router_features};
+use crate::nn::lstm::{BiLstm, LstmCalib};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use burn::nn::{LayerNorm, Linear};
 use burn::tensor::{Device, Int, Tensor, TensorData, activation};
 
@@ -287,105 +291,22 @@ fn to_tc(x: Tensor<3>) -> Tensor<2> {
     x.reshape([c, t]).transpose()
 }
 
-/// Bidirectional single-layer LSTM (PyTorch gate order i, f, g, o).
-struct BiLstm {
-    wih: Tensor<2>, // [in, 8H]: forward 4H | reverse 4H
-    b: Tensor<1>,   // [8H]: b_ih + b_hh, both directions
-    /// Recurrent weights on the host, row-major `[2][H][4H]`.
-    whh_host: Vec<f32>,
-    h: usize,
-}
-
-/// One LSTM direction on the host. `xw`: `[T][4H]` input projections (with
-/// bias), already in step order; `whh`: `[H][4H]`. Returns `[T][H]`.
-fn lstm_dir(xw: &[f32], whh: &[f32], hh: usize) -> Vec<f32> {
-    let h4 = 4 * hh;
-    let t = xw.len() / h4;
-    let sig = |v: f32| 1.0 / (1.0 + (-v).exp());
-    let mut h = vec![0.0f32; hh];
-    let mut c = vec![0.0f32; hh];
-    let mut g = vec![0.0f32; h4];
-    let mut out = vec![0.0f32; t * hh];
-    for step in 0..t {
-        g.copy_from_slice(&xw[step * h4..(step + 1) * h4]);
-        // g += h · Whh as a sum of scaled rows: contiguous axpy, vectorised.
-        for (k, &hk) in h.iter().enumerate() {
-            if hk != 0.0 {
-                let row = &whh[k * h4..(k + 1) * h4];
-                for (gj, wj) in g.iter_mut().zip(row) {
-                    *gj += hk * wj;
-                }
-            }
-        }
-        for j in 0..hh {
-            let i = sig(g[j]);
-            let f = sig(g[hh + j]);
-            let gg = g[2 * hh + j].tanh();
-            let o = sig(g[3 * hh + j]);
-            c[j] = f * c[j] + i * gg;
-            h[j] = o * c[j].tanh();
-        }
-        out[step * hh..(step + 1) * hh].copy_from_slice(&h);
-    }
-    out
-}
-
-impl BiLstm {
-    fn load(w: &mut Weights, p: &str) -> Res<Self> {
-        let f = w.mat_t(&format!("{p}.weight_ih_l0"))?;
-        let r = w.mat_t(&format!("{p}.weight_ih_l0_reverse"))?;
-        let hf = w.mat_t(&format!("{p}.weight_hh_l0"))?;
-        let hr = w.mat_t(&format!("{p}.weight_hh_l0_reverse"))?;
-        let b = Tensor::cat(
-            vec![
-                w.t1(&format!("{p}.bias_ih_l0"))? + w.t1(&format!("{p}.bias_hh_l0"))?,
-                w.t1(&format!("{p}.bias_ih_l0_reverse"))?
-                    + w.t1(&format!("{p}.bias_hh_l0_reverse"))?,
-            ],
-            0,
-        );
-        let h = hf.dims()[0];
-        let whh = Tensor::stack::<3>(vec![hf, hr], 0);
-        Ok(Self {
-            wih: Tensor::cat(vec![f, r], 1),
-            b,
-            whh_host: readback(whh)?,
-            h,
-        })
-    }
-
-    /// `x`: `[T, in]` → `[T, 2H]` (forward | reverse). The input projection is
-    /// one matmul on the device; the recurrence (tiny per-step matvecs that
-    /// would otherwise be ~12 dispatches a step) runs on the host, the two
-    /// directions in parallel.
-    fn fwd(&self, x: Tensor<2>) -> Tensor<2> {
-        let t = x.dims()[0];
-        let device = x.device();
-        let (hh, h4) = (self.h, 4 * self.h);
-        let xw = readback(x.matmul(self.wih.clone()) + self.b.clone().unsqueeze::<2>())
-            .expect("lstm readback"); // [T][8H]
-        let dir = |d: usize| {
-            let mut seq = Vec::with_capacity(t * h4);
-            for step in 0..t {
-                let s = if d == 0 { step } else { t - 1 - step };
-                seq.extend_from_slice(&xw[s * 2 * h4 + d * h4..s * 2 * h4 + (d + 1) * h4]);
-            }
-            lstm_dir(&seq, &self.whh_host[d * hh * h4..(d + 1) * hh * h4], hh)
-        };
-        let (fo, ro) = rayon::join(|| dir(0), || dir(1));
-        let mut out = vec![0.0f32; t * 2 * hh];
-        for step in 0..t {
-            out[step * 2 * hh..step * 2 * hh + hh].copy_from_slice(&fo[step * hh..(step + 1) * hh]);
-            let rs = t - 1 - step;
-            out[step * 2 * hh + hh..(step + 1) * 2 * hh]
-                .copy_from_slice(&ro[rs * hh..(rs + 1) * hh]);
-        }
-        Tensor::<1>::from_data(
-            TensorData::new(out, [t * 2 * hh]),
-            (&device, crate::backend::float_dtype(&device)),
-        )
-        .reshape([t, 2 * hh])
-    }
+/// Bidirectional single-layer LSTM ([`BiLstm`]) from `{p}.weight_ih_l0`, … .
+fn load_lstm(w: &mut Weights, p: &str) -> Res<BiLstm> {
+    let f = w.mat_t(&format!("{p}.weight_ih_l0"))?;
+    let r = w.mat_t(&format!("{p}.weight_ih_l0_reverse"))?;
+    let hf = w.mat_t(&format!("{p}.weight_hh_l0"))?;
+    let hr = w.mat_t(&format!("{p}.weight_hh_l0_reverse"))?;
+    let b = Tensor::cat(
+        vec![
+            w.t1(&format!("{p}.bias_ih_l0"))? + w.t1(&format!("{p}.bias_hh_l0"))?,
+            w.t1(&format!("{p}.bias_ih_l0_reverse"))? + w.t1(&format!("{p}.bias_hh_l0_reverse"))?,
+        ],
+        0,
+    );
+    let h = hf.dims()[0];
+    let whh = Tensor::stack::<3>(vec![hf, hr], 0);
+    Ok(BiLstm::new(Tensor::cat(vec![f, r], 1), b, readback(whh)?, h))
 }
 
 /// StyleTTS2 `AdainResBlk1d`.
@@ -453,6 +374,37 @@ struct AdaInResBlock1 {
     alpha2: Vec<Tensor<3>>,
     /// Host copies of `alpha1`/`alpha2`, set with the int8 path.
     alpha_host: Option<[Vec<Vec<f32>>; 2]>,
+    /// Channel-expert form of each `(convs1[j], convs2[j])` pair.
+    moe: Vec<Option<ConvMoe>>,
+    /// Input-magnitude distributions of `convs1[j]` / `convs2[j]`.
+    teal: Vec<[Teal; 2]>,
+    /// While calibrating the knobs: per pair, expert and magnitude statistics.
+    rec: Option<Vec<(Mutex<ConvMoeCalib>, [Mutex<Teal>; 2])>>,
+    /// Per pair: column norms of `convs2[j]` (calibration only).
+    w2norm: Vec<Vec<f32>>,
+}
+
+/// Knob settings for one call of the vocoder's residual blocks at one
+/// stage. See [`crate::nn::conv_moe`].
+#[derive(Default)]
+struct Ctx {
+    /// Frame gate: per output chunk, run it?
+    run: Option<Vec<bool>>,
+    /// Per chunk: mean predicted energy (router feature).
+    energy: Vec<f32>,
+    /// Fraction of routed channel experts dropped per chunk.
+    moe_drop: f32,
+    /// Input-group sparsity target (TEAL).
+    teal: f32,
+}
+
+/// Per-channel AdaIN scale and shift for moments `st` and style affine `(g, b)`.
+fn adain_coeffs(st: &Moments, (g, b): (&[f32], &[f32])) -> (Vec<f32>, Vec<f32>) {
+    let c = g.len();
+    let var = st.var();
+    let scale: Vec<f32> = (0..c).map(|ch| (1.0 + g[ch]) / ((var[ch] as f32) + 1e-5).sqrt()).collect();
+    let shift = (0..c).map(|ch| b[ch] - st.mean[ch] as f32 * scale[ch]).collect();
+    (scale, shift)
 }
 
 /// Fast `sin` for the host Snake: reduce to `[-π/2, π/2]` branch-free, then a
@@ -525,17 +477,12 @@ fn snake_quant(
     st: &Moments,
     (g, b): (&[f32], &[f32]),
     alpha: &[f32],
+    active: Option<&[bool]>,
 ) -> (Vec<i8>, Vec<f32>) {
     let c = q.ci();
-    let (mean, var) = (&st.mean, st.var());
-    let scale: Vec<f32> = (0..c)
-        .map(|ch| (1.0 + g[ch]) / ((var[ch] as f32) + 1e-5).sqrt())
-        .collect();
-    let shift: Vec<f32> = (0..c)
-        .map(|ch| b[ch] - mean[ch] as f32 * scale[ch])
-        .collect();
+    let (scale, shift) = adain_coeffs(st, (&g[..c], &b[..c]));
     let inv_a: Vec<f32> = alpha.iter().map(|a| 1.0 / a).collect();
-    q.quantise_tm(t, |s, row| {
+    q.quantise_tm_active(t, active, |s, row| {
         let src = &x[s * stride..s * stride + c];
         for ch in 0..c {
             let y = src[ch] * scale[ch] + shift[ch];
@@ -555,6 +502,10 @@ impl AdaInResBlock1 {
             alpha1: vec![],
             alpha2: vec![],
             alpha_host: None,
+            moe: vec![None, None, None],
+            teal: vec![[Teal::default(), Teal::default()], [Teal::default(), Teal::default()], [Teal::default(), Teal::default()]],
+            rec: None,
+            w2norm: vec![],
         };
         for (j, d) in [1, 3, 5].into_iter().enumerate() {
             b.convs1
@@ -582,8 +533,10 @@ impl AdaInResBlock1 {
 
     /// Int8 path on a time-major `[t][c]` host buffer with moments `st`:
     /// adain + Snake fused with quantisation, convs on the int8 kernel, the
-    /// residual and the next norm's moments in the conv epilogue.
-    fn fwd_tm(&self, x: &[f32], t: usize, st: &Moments, s: &Tensor<2>) -> Vec<f32> {
+    /// residual and the next norm's moments in the conv epilogue. `ctx`'s
+    /// knobs turn into the kernel's per-chunk [`Plan`]s.
+    #[allow(clippy::too_many_lines)]
+    fn fwd_tm(&self, x: &[f32], t: usize, st: &Moments, s: &Tensor<2>, ctx: &Ctx) -> Vec<f32> {
         let alpha = self.alpha_host.as_ref().expect("int8 block");
         let mut xh = x.to_vec();
         let mut st = st.clone();
@@ -592,36 +545,142 @@ impl AdaInResBlock1 {
             let n = h.len() / 2;
             (h[..n].to_vec(), h[n..].to_vec())
         };
+        // Frame gate: conv2 (the residual) runs the gated chunks, conv1 their
+        // halo, each conv's input its own halo.
+        let run2 = ctx.run.as_deref();
+        let run1 = run2.map(|r| dilate(r, 1));
+        let in1 = run1.as_deref().map(|r| dilate(r, 1));
         for j in 0..3 {
-            let (q1, q2) = (
-                self.convs1[j].int8().expect("int8 conv"),
-                self.convs2[j].int8().expect("int8 conv"),
-            );
+            let moe = self.moe[j].as_ref().filter(|_| ctx.moe_drop > 0.0);
+            let (q1, q2) = match moe {
+                Some(m) => (&m.q1, &m.q2),
+                None => (
+                    self.convs1[j].int8().expect("int8 conv"),
+                    self.convs2[j].int8().expect("int8 conv"),
+                ),
+            };
             let c = q1.ci();
             assert!(q2.co_padded() == c, "channels not a multiple of 8");
             let (g, b) = affine(&self.adain1[j]);
-            let (xq, xs) = snake_quant(q1, &xh, c, t, &st, (&g, &b), &alpha[0][j]);
-            let mut y = vec![0.0f32; t * q1.co_padded()];
-            let st1 = q1.conv_into(&xq, &xs, t, &mut y, false);
-            let (g, b) = affine(&self.adain2[j]);
-            let (xq, xs) = snake_quant(q2, &y, q1.co_padded(), t, &st1, (&g, &b), &alpha[1][j]);
-            st = q2.conv_into(&xq, &xs, t, &mut xh, true);
+            let (xq, xs) = snake_quant(q1, &xh, c, t, &st, (&g, &b), &alpha[0][j], in1.as_deref());
+            let rec = self.rec.as_ref().map(|r| &r[j]);
+            let mag1 = (ctx.teal > 0.0 || moe.is_some() || rec.is_some()).then(|| q1.group_magnitude(&xq, &xs, t));
+            let teal_mask = |mag: &[f32], tl: &Teal, groups: usize| {
+                (ctx.teal > 0.0).then(|| Teal::masks(mag, groups, tl.threshold(ctx.teal)))
+            };
+            let mask1 = mag1.as_deref().and_then(|m| teal_mask(m, &self.teal[j][0], q1.in_groups()));
+            let feats: Option<Vec<Vec<f32>>> = mag1.as_deref().map(|m| {
+                m.chunks(q1.in_groups())
+                    .enumerate()
+                    .map(|(b, gm)| router_features(gm, ctx.energy.get(b).copied().unwrap_or(0.0)))
+                    .collect()
+            });
+            // Channel experts: per chunk the shared group + the top routed.
+            let omask = moe.map(|m| {
+                let r = m.spec.routed();
+                let keep = r - ((r as f32 * ctx.moe_drop).round() as usize).min(r);
+                m.spec.masks(&m.spec.route(feats.as_deref().expect("features"), keep))
+            });
+            let cop1 = q1.co_padded();
+            let mut y = vec![0.0f32; t * cop1];
+            let plan1 = Plan {
+                run: run1.as_deref(),
+                in_groups: mask1.as_deref(),
+                in_fill: None,
+                out_groups: omask.as_deref(),
+                out_group: LANE,
+                out_fill: moe.map(|m| m.spec.fill_y.as_slice()),
+            };
+            let st1 = q1.conv_plan(&xq, &xs, t, &mut y, false, &plan1);
+            let (mut g2, mut b2) = affine(&self.adain2[j]);
+            let mut a2 = alpha[1][j].clone();
+            if let Some(m) = moe {
+                g2 = m.spec.gather(&g2);
+                b2 = m.spec.gather(&b2);
+                a2 = m.spec.gather(&a2);
+            }
+            let (xq2, xs2) = snake_quant(q2, &y, cop1, t, &st1, (&g2, &b2), &a2, run1.as_deref());
+            let mag2 = (ctx.teal > 0.0 || rec.is_some()).then(|| q2.group_magnitude(&xq2, &xs2, t));
+            if let Some((mc, tl)) = rec {
+                // Expert statistics on the dense pass: per chunk, how far each
+                // middle channel's activation strays from its mean, weighted
+                // by what conv2 does with it.
+                let (sc, sh) = adain_coeffs(&st1, (&g2, &b2));
+                let snake1 = |v: f32, a: f32| {
+                    let s = (a * v).sin();
+                    v + s * s / a
+                };
+                let mut zbar = vec![0.0f64; c];
+                for r in y.chunks(cop1) {
+                    for ch in 0..c {
+                        zbar[ch] += f64::from(snake1(r[ch] * sc[ch] + sh[ch], a2[ch]));
+                    }
+                }
+                zbar.iter_mut().for_each(|z| *z /= t as f64);
+                let mut m = mc.lock().expect("calib");
+                if m.ysum.is_empty() {
+                    m.ysum = vec![0.0; c];
+                }
+                for (bi, chunk) in y.chunks(cop1 * crate::flex::conv_i8::CHUNK).enumerate() {
+                    let mut imp = vec![0.0f32; c];
+                    let rows = chunk.len() / cop1;
+                    for r in chunk.chunks(cop1) {
+                        for ch in 0..c {
+                            let z = snake1(r[ch] * sc[ch] + sh[ch], a2[ch]);
+                            imp[ch] += (z - zbar[ch] as f32).abs();
+                            m.ysum[ch] += f64::from(r[ch]);
+                        }
+                    }
+                    imp.iter_mut().zip(&self.w2norm[j]).for_each(|(v, w)| *v = *v / rows as f32 * w);
+                    m.imp.push(imp);
+                    m.feats.push(feats.as_ref().expect("features")[bi].clone());
+                }
+                m.yn += t as f64;
+                drop(m);
+                tl[0].lock().expect("calib").record(mag1.as_deref().expect("mag"));
+                tl[1].lock().expect("calib").record(mag2.as_deref().expect("mag"));
+            }
+            let tmask2 = mag2.as_deref().and_then(|m| teal_mask(m, &self.teal[j][1], q2.in_groups()));
+            let mask2: Option<Vec<u64>> = match (&omask, &tmask2) {
+                (Some(a), Some(b)) => Some(a.iter().zip(b).map(|(a, b)| a & b).collect()),
+                (Some(a), None) => Some(a.clone()),
+                (None, b) => b.clone(),
+            };
+            // A dropped expert channel is taken to hold its calibrated value
+            // through this AdaIN + Snake.
+            let fill2: Option<Vec<f32>> = moe.map(|m| {
+                let (sc, sh) = adain_coeffs(&st1, (&g2, &b2));
+                (0..c)
+                    .map(|ch| {
+                        let v = m.spec.fill_y[ch] * sc[ch] + sh[ch];
+                        let s = (a2[ch] * v).sin();
+                        v + s * s / a2[ch]
+                    })
+                    .collect()
+            });
+            let plan2 = Plan {
+                run: run2,
+                in_groups: mask2.as_deref(),
+                in_fill: fill2.as_deref(),
+                ..Plan::default()
+            };
+            st = q2.conv_plan(&xq2, &xs2, t, &mut xh, true, &plan2);
         }
         xh
     }
 
     /// Int8 path for one block on a device tensor.
-    fn fwd_host(&self, x: Tensor<3>, s: &Tensor<2>) -> Tensor<3> {
+    fn fwd_host(&self, x: Tensor<3>, s: &Tensor<2>, ctx: &Ctx) -> Tensor<3> {
         let device = x.device();
         let [_, c, t] = x.dims();
         let xh = to_tm(&readback(x).expect("resblock readback"), c, t);
         let st = Moments::of_tm(&xh, c, c, t);
-        upload_ct(&from_tm(&self.fwd_tm(&xh, t, &st, s), c, t), c, t, &device)
+        upload_ct(&from_tm(&self.fwd_tm(&xh, t, &st, s, ctx), c, t), c, t, &device)
     }
 
-    fn fwd(&self, mut x: Tensor<3>, s: &Tensor<2>) -> Tensor<3> {
+    fn fwd(&self, mut x: Tensor<3>, s: &Tensor<2>, ctx: &Ctx) -> Tensor<3> {
         if self.host() {
-            return self.fwd_host(x, s);
+            return self.fwd_host(x, s, ctx);
         }
         for j in 0..3 {
             let t = snake(adain(&self.adain1[j], x.clone(), s), &self.alpha1[j]);
@@ -739,7 +798,7 @@ impl Predictor {
         let mut dur_lstms = vec![];
         let mut dur_norms = vec![];
         for l in 0..n_layer {
-            dur_lstms.push(BiLstm::load(
+            dur_lstms.push(load_lstm(
                 w,
                 &format!("predictor.text_encoder.lstms.{}", 2 * l),
             )?);
@@ -756,9 +815,9 @@ impl Predictor {
         Ok(Self {
             dur_lstms,
             dur_norms,
-            lstm: BiLstm::load(w, "predictor.lstm")?,
+            lstm: load_lstm(w, "predictor.lstm")?,
             dur_proj: load_lin(w, "predictor.duration_proj.linear_layer")?,
-            shared: BiLstm::load(w, "predictor.shared")?,
+            shared: load_lstm(w, "predictor.shared")?,
             f0: blocks(w, "F0")?,
             n: blocks(w, "N")?,
             f0_proj: Conv::load(w, "predictor.F0_proj", 1, 0, 1)?,
@@ -788,7 +847,7 @@ impl TextEncoder {
         Ok(Self {
             emb,
             convs,
-            lstm: BiLstm::load(w, "text_encoder.lstm")?,
+            lstm: load_lstm(w, "text_encoder.lstm")?,
         })
     }
 
@@ -812,6 +871,40 @@ struct Generator {
     src_b: f32,
     stft_basis: Tensor<3>,  // [22, 1, 20]: windowed cos | -sin
     istft_basis: Tensor<3>, // [22, 1, 20]: windowed inverse rfft
+    /// Frame-gate thresholds per knob level (calibrated energy quantiles).
+    gate_levels: Vec<f32>,
+    /// Distillation: per stage, the noise branch's output then the resblock
+    /// input, each `([c][t], c, t)`.
+    capture: Option<Mutex<Vec<(Vec<f32>, usize, usize)>>>,
+}
+
+/// Frame-gate levels: the fraction of calibration frames below the threshold.
+const GATE_QUANTILES: [f32; 5] = [0.02, 0.05, 0.1, 0.2, 0.3];
+/// Channel-expert levels: fraction of routed experts dropped per chunk.
+const MOE_DROP: [f32; 6] = [0.0, 0.125, 0.25, 0.5, 0.75, 1.0];
+/// Magnitude-threshold levels: input-group sparsity target.
+const TEAL_SPARSITY: [f32; 6] = [0.0, 0.02, 0.05, 0.1, 0.2, 0.3];
+/// LSTM unit-pruning levels: fraction of hidden units kept.
+const LSTM_KEEP: [f32; 5] = [1.0, 0.95, 0.9, 0.8, 0.7];
+/// LSTM low-rank levels: rank as a fraction of the input width (0: full).
+const LSTM_RANK: [f32; 4] = [0.0, 0.75, 0.5, 0.25];
+
+/// Knob levels (see [`crate::auto::Knob`]); atomics so the knobs can be
+/// switched on a shared model.
+#[derive(Default)]
+struct KnobLevels {
+    gate: AtomicUsize,
+    branch: AtomicUsize,
+    moe: AtomicUsize,
+    teal: AtomicUsize,
+    lstm_keep: AtomicUsize,
+    lstm_rank: AtomicUsize,
+}
+
+impl KnobLevels {
+    fn get(a: &AtomicUsize) -> usize {
+        a.load(Ordering::Relaxed)
+    }
 }
 
 fn hann() -> [f32; N_FFT] {
@@ -878,6 +971,8 @@ impl Generator {
             src_b: sb[0],
             stft_basis: w.up([2 * bins, 1, N_FFT], fwd),
             istft_basis: w.up([2 * bins, 1, N_FFT], inv),
+            gate_levels: Vec::new(),
+            capture: None,
         })
     }
 
@@ -938,7 +1033,33 @@ impl Generator {
         out
     }
 
-    fn fwd(&self, mut x: Tensor<3>, s: &Tensor<2>, har_src: Vec<f32>) -> Tensor<1> {
+    /// Knob settings for a stage of `t` steps, from the per-frame energy.
+    fn ctx(&self, kl: &KnobLevels, energy: &[f32], t: usize) -> Ctx {
+        let gate = KnobLevels::get(&kl.gate);
+        let run = (gate > 0)
+            .then(|| self.gate_levels.get(gate - 1))
+            .flatten()
+            .and_then(|&threshold| FrameGate { threshold }.plan(energy, t));
+        let moe_drop = MOE_DROP[KnobLevels::get(&kl.moe).min(MOE_DROP.len() - 1)];
+        let teal = TEAL_SPARSITY[KnobLevels::get(&kl.teal).min(TEAL_SPARSITY.len() - 1)];
+        let energy = if energy.is_empty() {
+            Vec::new()
+        } else {
+            let per = t as f64 / energy.len() as f64;
+            (0..t.div_ceil(crate::flex::conv_i8::CHUNK))
+                .map(|b| {
+                    let c = crate::flex::conv_i8::CHUNK;
+                    let f0 = ((b * c) as f64 / per) as usize;
+                    let f1 = ((((b + 1) * c).min(t) as f64 / per).ceil() as usize).clamp(f0 + 1, energy.len());
+                    let f0 = f0.min(f1 - 1);
+                    energy[f0..f1].iter().sum::<f32>() / (f1 - f0) as f32
+                })
+                .collect()
+        };
+        Ctx { run, energy, moe_drop, teal }
+    }
+
+    fn fwd(&self, mut x: Tensor<3>, s: &Tensor<2>, har_src: Vec<f32>, energy: &[f32], kl: &KnobLevels) -> Tensor<1> {
         let device = x.device();
         let bins = N_FFT / 2 + 1;
         // STFT (center=True, reflect pad n_fft/2) of the source → [1, 22, frames].
@@ -970,36 +1091,54 @@ impl Generator {
         let phase = im.atan2(re).mask_fill(edge, PI);
         let har = Tensor::cat(vec![mag, phase], 1);
 
+        // Branch drop: level 1 drops the kernel-11 resblock at the last
+        // stage, level 2 at both.
+        let branch = KnobLevels::get(&kl.branch);
         for i in 0..2 {
             x = activation::leaky_relu(x, 0.1);
-            let xs = self.noise_res[i].fwd(self.noise_convs[i].fwd(har.clone()), s);
+            let nx = self.noise_convs[i].fwd(har.clone());
+            let nctx = self.ctx(kl, energy, nx.dims()[2]);
+            let xs = self.noise_res[i].fwd(nx, s, &nctx);
             x = self.ups[i].fwd(x);
             if i == 1 {
                 // ReflectionPad1d((1, 0))
                 let [b, c, _] = x.dims();
                 x = Tensor::cat(vec![x.clone().slice([0..b, 0..c, 1..2]), x], 2);
             }
+            if let Some(c) = &self.capture {
+                let [_, ch, t] = xs.dims();
+                c.lock().expect("capture").push((readback(xs.clone()).expect("capture readback"), ch, t));
+            }
             x = x + xs;
+            if let Some(c) = &self.capture {
+                let [_, ch, t] = x.dims();
+                c.lock().expect("capture").push((readback(x.clone()).expect("capture readback"), ch, t));
+            }
             if self.resblocks[3 * i].host() {
                 // Int8: one readback, the three blocks on the host, one upload.
                 let [_, c, t] = x.dims();
                 let xh = to_tm(&readback(x).expect("resblock readback"), c, t);
                 // The three blocks read the same input: one moments pass.
                 let st = Moments::of_tm(&xh, c, c, t);
+                let ctx = self.ctx(kl, energy, t);
                 let mut acc = vec![0.0f32; c * t];
-                for j in 0..3 {
-                    let y = self.resblocks[3 * i + j].fwd_tm(&xh, t, &st, s);
+                let n = if branch >= 2 - i { 2 } else { 3 };
+                for j in 0..n {
+                    let y = self.resblocks[3 * i + j].fwd_tm(&xh, t, &st, s, &ctx);
                     acc.iter_mut().zip(&y).for_each(|(a, y)| *a += y);
                 }
-                acc.iter_mut().for_each(|a| *a /= 3.0);
+                let inv = 1.0 / n as f32;
+                acc.iter_mut().for_each(|a| *a *= inv);
                 x = upload_ct(&from_tm(&acc, c, t), c, t, &device);
                 continue;
             }
-            let mut acc = self.resblocks[3 * i].fwd(x.clone(), s);
-            for j in 1..3 {
-                acc = acc + self.resblocks[3 * i + j].fwd(x.clone(), s);
+            let ctx = Ctx::default();
+            let n = if branch >= 2 - i { 2 } else { 3 };
+            let mut acc = self.resblocks[3 * i].fwd(x.clone(), s, &ctx);
+            for j in 1..n {
+                acc = acc + self.resblocks[3 * i + j].fwd(x.clone(), s, &ctx);
             }
-            x = acc.div_scalar(3.0);
+            x = acc.div_scalar(n as f32);
         }
         x = activation::leaky_relu(x, 0.01);
         let x = self.conv_post.fwd(x);
@@ -1109,6 +1248,8 @@ impl Prepared {
 struct Front {
     x: Tensor<3>,
     f0: Vec<f32>,
+    /// Predicted energy (`N`), one per F0 frame.
+    energy: Vec<f32>,
     durations: Vec<u32>,
     s_dec: Tensor<2>,
     frames: usize,
@@ -1139,15 +1280,28 @@ pub struct Kokoro {
     pool: Option<std::sync::Arc<rayon::ThreadPool>>,
     /// [`crate::auto::file_id`] of the weights.
     id: String,
+    /// Lossy knob levels ([`crate::auto::Knob`]).
+    knob: KnobLevels,
+    /// While calibrating the knobs: every predicted energy value.
+    energy_rec: Option<Mutex<Vec<f32>>>,
+    /// Branch-drop level the loaded (pruned) weights were fine-tuned for.
+    branch_pin: usize,
+    /// Whether [`crate::auto::tune`] finished or is deferred to
+    /// [`crate::init`]'s background tune (see [`Kokoro::poll_tune`]).
+    tuned: crate::auto::Tuned,
 }
 
 /// What the lines of `kokoro-sample-ids.txt` say, in order.
-pub const SAMPLE_TEXT: [&str; 5] = [
+/// Rows of `eval-speech.tsv` added to the tuning sample.
+const HARD_SAMPLE: [usize; 6] = [1, 11, 18, 22, 32, 40];
+
+pub const SAMPLE_TEXT: [&str; 6] = [
     "Your package was sent to the front porch this afternoon.",
     "Remind me to call the dentist before lunch on Friday.",
     "The meeting with the design team moved to half past three.",
     "Battery is low, so I turned on power saving for you.",
     "Three new messages came while you were driving home.",
+    "Your package.",
 ];
 
 impl crate::auto::AutoModel for Kokoro {
@@ -1155,18 +1309,33 @@ impl crate::auto::AutoModel for Kokoro {
         format!("kokoro-{}", self.id)
     }
 
-    /// Five short assistant-style sentences with one `af_heart` style row.
+    /// Five short assistant-style sentences and one two-word one (short
+    /// utterances are where pauses weigh most) with one `af_heart` style row.
     fn run_sample(&self) -> Result<crate::auto::Output, String> {
         let style: Vec<f32> = include_bytes!("kokoro-sample-style.f32")
             .chunks_exact(4)
             .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             .collect();
-        let mut pcm = Vec::new();
+        let mut clips = Vec::new();
+        let mut texts: Vec<String> = SAMPLE_TEXT.iter().map(|t| (*t).to_string()).collect();
         for line in include_str!("kokoro-sample-ids.txt").lines() {
             let ids: Vec<u32> = line.split_whitespace().filter_map(|t| t.parse().ok()).collect();
-            pcm.extend(self.synth(&ids, &style, 1.0, None).map_err(|e| e.to_string())?.pcm);
+            clips.push(self.synth(&ids, &style, 1.0, None).map_err(|e| e.to_string())?.pcm);
         }
-        Ok(crate::auto::Output::Audio { pcm, rate: SAMPLE_RATE, text: Some(SAMPLE_TEXT.join(" ")) })
+        // Plus hard items from the speech eval set (minimal pairs, a
+        // tongue-twister, rare names, numbers, near-homophones, a consonant
+        // cluster): the easy sentences alone let lossy settings through.
+        let hard: Vec<(&str, &str)> = include_str!("../eval-speech.tsv")
+            .lines()
+            .filter_map(|l| l.split_once('\t'))
+            .collect();
+        for i in HARD_SAMPLE {
+            let (text, ids) = hard[i];
+            let ids: Vec<u32> = ids.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+            clips.push(self.synth(&ids, &style, 1.0, None).map_err(|e| e.to_string())?.pcm);
+            texts.push(text.to_string());
+        }
+        Ok(crate::auto::Output::Clips { clips, texts, rate: SAMPLE_RATE })
     }
 
     /// Stride-1 convs of the decoder blocks (one group each) and of each
@@ -1194,6 +1363,281 @@ impl crate::auto::AutoModel for Kokoro {
     fn set_pool(&mut self, pool: Option<std::sync::Arc<rayon::ThreadPool>>) {
         self.pool = pool;
     }
+
+    fn knobs(&self) -> Vec<crate::auto::Knob> {
+        self.level_knobs().iter().map(|k| crate::auto::Knob { name: k.name.into(), settings: k.count }).collect()
+    }
+
+    fn set_knob(&mut self, knob: usize, setting: usize) {
+        if let Some(k) = self.level_knobs().get(knob) {
+            k.set(setting);
+        }
+    }
+
+    fn describe_knob(&self, knob: usize, setting: usize) -> String {
+        self.level_knobs().get(knob).map_or_else(String::new, |k| (k.desc)(setting))
+    }
+
+    fn prepare_knobs(&mut self, cached: Option<&str>) -> Result<Option<String>, String> {
+        let state = match cached.and_then(|c| serde_json::from_str::<KnobState>(c).ok()) {
+            Some(s) => s,
+            None => {
+                self.begin_knob_calibration().map_err(|e| e.to_string())?;
+                let r = self.run_sample();
+                let s = self.end_knob_calibration();
+                r?;
+                s
+            }
+        };
+        self.install_knobs(&state).map_err(|e| e.to_string())?;
+        Ok(serde_json::to_string(&state).ok())
+    }
+}
+
+/// A knob whose level lives in an atomic the model reads at run time.
+struct LevelKnob<'a> {
+    name: &'static str,
+    level: &'a AtomicUsize,
+    count: usize,
+    desc: Box<dyn Fn(usize) -> String + 'a>,
+    on_set: Option<Box<dyn Fn(usize) + 'a>>,
+    /// Lowest level stored (a setting pinned by the weights).
+    floor: usize,
+}
+
+impl LevelKnob<'_> {
+    fn set(&self, level: usize) {
+        self.level.store(level.max(self.floor), Ordering::Relaxed);
+        if let Some(f) = &self.on_set {
+            f(level);
+        }
+    }
+}
+
+impl Kokoro {
+    /// The lossy knobs, in tuning order.
+    fn level_knobs(&self) -> Vec<LevelKnob<'_>> {
+        let k = &self.knob;
+        let g = &self.decoder.generator;
+        let gate = g.gate_levels.clone();
+        let lstms = [&self.predictor.shared, &self.text_encoder.lstm];
+        let lstm_set = move |kl: &KnobLevels| {
+            let keep = LSTM_KEEP[KnobLevels::get(&kl.lstm_keep).min(LSTM_KEEP.len() - 1)];
+            let rank = LSTM_RANK[KnobLevels::get(&kl.lstm_rank).min(LSTM_RANK.len() - 1)];
+            for l in lstms {
+                let kept = (l.hidden() as f32 * keep).round() as usize;
+                l.configure(kept, (rank > 0.0).then(|| (l.input_dim() as f32 * rank) as usize));
+            }
+        };
+        vec![
+            LevelKnob {
+                name: "kokoro.vocoder.frame_gate",
+                level: &k.gate,
+                count: gate.len() + 1,
+                desc: Box::new(move |l| match l {
+                    0 => "off".into(),
+                    l => format!("skip below energy {:.3} ({:.0} % of sample frames)", gate[l - 1], GATE_QUANTILES[l - 1] * 100.0),
+                }),
+                on_set: None,
+                floor: 0,
+            },
+            LevelKnob {
+                name: "kokoro.vocoder.branch_drop",
+                level: &k.branch,
+                count: if self.branch_pin > 0 { 1 } else { 3 },
+                desc: Box::new(|l| ["all branches", "no kernel-11 branch at stage 2", "no kernel-11 branch"][l].into()),
+                on_set: None,
+                floor: self.branch_pin,
+            },
+            LevelKnob {
+                name: "kokoro.vocoder.conv_experts",
+                level: &k.moe,
+                count: if g.resblocks.iter().any(|r| r.moe.iter().any(Option::is_some)) { MOE_DROP.len() } else { 1 },
+                desc: Box::new(|l| format!("drop {:.0} % of routed channel experts per chunk", MOE_DROP[l] * 100.0)),
+                on_set: None,
+                floor: 0,
+            },
+            LevelKnob {
+                name: "kokoro.vocoder.magnitude_threshold",
+                level: &k.teal,
+                count: if g.resblocks.iter().any(|r| !r.teal[0][0].dist.is_empty()) { TEAL_SPARSITY.len() } else { 1 },
+                desc: Box::new(|l| format!("input-group sparsity {:.0} %", TEAL_SPARSITY[l] * 100.0)),
+                on_set: None,
+                floor: 0,
+            },
+            LevelKnob {
+                name: "kokoro.lstm.prune",
+                level: &k.lstm_keep,
+                count: if lstms.iter().all(|l| l.stats.is_some()) { LSTM_KEEP.len() } else { 1 },
+                desc: Box::new(|l| format!("keep {:.0} % of hidden units", LSTM_KEEP[l] * 100.0)),
+                on_set: Some(Box::new(move |_| lstm_set(k))),
+                floor: 0,
+            },
+            LevelKnob {
+                name: "kokoro.lstm.low_rank",
+                level: &k.lstm_rank,
+                count: if lstms.iter().all(|l| l.stats.is_some()) { LSTM_RANK.len() } else { 1 },
+                desc: Box::new(|l| match LSTM_RANK[l] {
+                    r if r == 0.0 => "full rank".into(),
+                    r => format!("W_ih rank = {:.0} % of input width", r * 100.0),
+                }),
+                on_set: Some(Box::new(move |_| lstm_set(k))),
+                floor: 0,
+            },
+        ]
+    }
+
+}
+
+/// Everything the knobs need, gathered on the sample (cacheable).
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct KnobState {
+    /// Frame-gate thresholds, one per level above 0.
+    gate: Vec<f32>,
+    /// Per vocoder residual block (`resblocks` then `noise_res`), per pair.
+    moe: Vec<Vec<Option<ConvMoeSpec>>>,
+    teal: Vec<Vec<[Teal; 2]>>,
+    /// `predictor.shared`, `text_encoder.lstm`.
+    lstm: Vec<Option<LstmCalib>>,
+}
+
+/// Host `[co, ci, k]` weights, bias and the int8 form's settings of a conv.
+fn conv_host(c: &Conv) -> Res<(Vec<f32>, Option<Vec<f32>>, [usize; 3])> {
+    let w = c.weight();
+    let sh = w.dims();
+    Ok((readback(w)?, c.bias().map(readback).transpose()?, sh))
+}
+
+fn qconv(c: &Conv, w: &[f32], b: Option<&[f32]>, amax: Option<&[f32]>) -> crate::flex::conv_i8::QConv1d {
+    let ((ci, co), k) = (c.channels(), c.spec().kernel);
+    let (dil, pad) = (c.spec().dilation, c.spec().pads().0);
+    match amax {
+        Some(a) if a.iter().any(|v| *v > 0.0) => {
+            crate::flex::conv_i8::QConv1d::new_smoothed(w, b, co, ci, k, dil, pad, a, crate::nn::conv::SMOOTH_ALPHA)
+        }
+        _ => crate::flex::conv_i8::QConv1d::new(w, b, co, ci, k, dil, pad),
+    }
+}
+
+impl AdaInResBlock1 {
+    /// Pair `j` as channel experts under `spec`.
+    fn build_moe(&self, j: usize, spec: ConvMoeSpec) -> Res<ConvMoe> {
+        let (c1, c2) = (&self.convs1[j], &self.convs2[j]);
+        let (w1, b1, [co1, ci1, k1]) = conv_host(c1)?;
+        let w1 = spec.permute(&w1, co1, ci1, k1, true);
+        let b1 = b1.map(|b| spec.gather(&b));
+        let q1 = qconv(c1, &w1, b1.as_deref(), c1.amax());
+        let (w2, b2, [co2, ci2, k2]) = conv_host(c2)?;
+        let w2 = spec.permute(&w2, co2, ci2, k2, false);
+        let a2 = c2.amax().map(|a| spec.gather(a));
+        let q2 = qconv(c2, &w2, b2.as_deref(), a2.as_deref());
+        Ok(ConvMoe { spec, q1, q2 })
+    }
+}
+
+impl Kokoro {
+    #[allow(dead_code)]
+    fn vocoder_blocks(&self) -> impl Iterator<Item = &AdaInResBlock1> {
+        let g = &self.decoder.generator;
+        g.resblocks.iter().chain(&g.noise_res)
+    }
+
+    fn vocoder_blocks_mut(&mut self) -> impl Iterator<Item = &mut AdaInResBlock1> {
+        let g = &mut self.decoder.generator;
+        g.resblocks.iter_mut().chain(&mut g.noise_res)
+    }
+
+    /// Knobs off, recorders on.
+    fn begin_knob_calibration(&mut self) -> Res<()> {
+        for k in [&self.knob.gate, &self.knob.branch, &self.knob.moe, &self.knob.teal, &self.knob.lstm_keep, &self.knob.lstm_rank] {
+            k.store(0, Ordering::Relaxed);
+        }
+        for l in [&self.predictor.shared, &self.text_encoder.lstm] {
+            l.configure(usize::MAX, None);
+        }
+        self.energy_rec = Some(Mutex::new(Vec::new()));
+        for b in self.vocoder_blocks_mut() {
+            b.moe = vec![None, None, None];
+            b.w2norm = b
+                .convs2
+                .iter()
+                .map(|c| {
+                    let (w, _, [co, ci, k]) = conv_host(c)?;
+                    Ok((0..ci)
+                        .map(|ch| {
+                            (0..co)
+                                .map(|o| w[(o * ci + ch) * k..(o * ci + ch + 1) * k].iter().map(|v| v * v).sum::<f32>())
+                                .sum::<f32>()
+                                .sqrt()
+                        })
+                        .collect())
+                })
+                .collect::<Res<_>>()?;
+            b.rec = b.host().then(|| {
+                (0..3)
+                    .map(|_| (Mutex::new(ConvMoeCalib::default()), [Mutex::new(Teal::default()), Mutex::new(Teal::default())]))
+                    .collect()
+            });
+        }
+        self.predictor.shared.begin_calibration();
+        self.text_encoder.lstm.begin_calibration();
+        Ok(())
+    }
+
+    fn end_knob_calibration(&mut self) -> KnobState {
+        let mut e = self.energy_rec.take().map(|m| m.into_inner().expect("energy calib")).unwrap_or_default();
+        e.retain(|v| v.is_finite());
+        e.sort_by(f32::total_cmp);
+        let gate = if e.is_empty() {
+            Vec::new()
+        } else {
+            GATE_QUANTILES.iter().map(|q| e[((e.len() as f32 * q) as usize).min(e.len() - 1)]).collect()
+        };
+        let mut moe = Vec::new();
+        let mut teal = Vec::new();
+        for b in self.vocoder_blocks_mut() {
+            b.w2norm = Vec::new();
+            let Some(rec) = b.rec.take() else {
+                moe.push(vec![None, None, None]);
+                teal.push(vec![[Teal::default(), Teal::default()], [Teal::default(), Teal::default()], [Teal::default(), Teal::default()]]);
+                continue;
+            };
+            let (mut ms, mut ts) = (Vec::new(), Vec::new());
+            for (j, (mc, tl)) in rec.into_iter().enumerate() {
+                let cal = mc.into_inner().expect("calib");
+                ms.push(ConvMoeSpec::build(&cal, b.convs1[j].channels().1));
+                let [mut t0, mut t1] = tl.map(|m| m.into_inner().expect("calib"));
+                t0.finish();
+                t1.finish();
+                ts.push([t0, t1]);
+            }
+            moe.push(ms);
+            teal.push(ts);
+        }
+        self.predictor.shared.end_calibration();
+        self.text_encoder.lstm.end_calibration();
+        let lstm = vec![self.predictor.shared.stats.clone(), self.text_encoder.lstm.stats.clone()];
+        KnobState { gate, moe, teal, lstm }
+    }
+
+    fn install_knobs(&mut self, st: &KnobState) -> Res<()> {
+        self.decoder.generator.gate_levels = st.gate.clone();
+        for ((b, ms), ts) in self.vocoder_blocks_mut().zip(&st.moe).zip(&st.teal) {
+            b.teal = ts.clone();
+            let mut built = Vec::new();
+            for (j, m) in ms.iter().enumerate() {
+                built.push(match m {
+                    Some(spec) if b.host() => Some(b.build_moe(j, spec.clone())?),
+                    _ => None,
+                });
+            }
+            b.moe = built;
+        }
+        for (l, c) in [&mut self.predictor.shared, &mut self.text_encoder.lstm].into_iter().zip(&st.lstm) {
+            l.stats = c.clone();
+        }
+        Ok(())
+    }
 }
 
 fn readback<const D: usize>(t: Tensor<D>) -> Res<Vec<f32>> {
@@ -1220,6 +1664,10 @@ impl Kokoro {
             device: device.clone(),
             pool: None,
             id: String::new(),
+            knob: KnobLevels::default(),
+            energy_rec: None,
+            branch_pin: 0,
+            tuned: crate::auto::Tuned::Done,
         };
         // Unused by inference: ALBERT's pooler, InstanceNorm running stats.
         w.map.retain(|k, _| !k.starts_with("bert.pooler"));
@@ -1234,9 +1682,57 @@ impl Kokoro {
         }
         let mut m = m;
         m.id = crate::auto::file_id(pth);
+        // `MUMMU_KOKORO_PRUNED`: weights from the offline pruning tool
+        // (`examples/vocoder-distill.rs`), not shipped by default.
+        if let Some(p) = std::env::var_os("MUMMU_KOKORO_PRUNED") {
+            let p = std::path::PathBuf::from(p);
+            m.apply_pruned(&p)?;
+            m.id = format!("{}-pruned-{}", m.id, crate::auto::file_id(&p));
+        }
+        m.knob.branch.store(m.branch_pin, Ordering::Relaxed);
         let cpu = crate::backend::is_flex(device);
-        crate::auto::tune(&mut m, cpu).map_err(KokoroError::Input)?;
+        m.tuned = crate::auto::tune(&mut m, cpu).map_err(KokoroError::Input)?;
         Ok(m)
+    }
+
+    /// When this model was loaded while [`crate::init`] was still tuning
+    /// its weights (it runs on safe defaults meanwhile) and that tune has
+    /// now finished, switch to the tuned settings (all from the cache, no
+    /// sample runs) and return `true`. Cheap otherwise: call it between
+    /// utterances.
+    ///
+    /// # Errors
+    /// Applying the cached tune fails.
+    pub fn poll_tune(&mut self) -> Res<bool> {
+        use crate::auto::AutoModel;
+        if self.tuned == crate::auto::Tuned::Done || !crate::auto::tune_ready(&self.weights_id()) {
+            return Ok(false);
+        }
+        let cpu = crate::backend::is_flex(&self.device);
+        self.tuned = crate::auto::tune(self, cpu).map_err(KokoroError::Input)?;
+        Ok(self.tuned == crate::auto::Tuned::Done)
+    }
+
+    /// Is this model on its tuned settings (not [`crate::init`]'s
+    /// interim defaults)?
+    #[must_use]
+    pub fn is_tuned(&self) -> bool {
+        self.tuned == crate::auto::Tuned::Done
+    }
+
+    /// Load for [`crate::init`]'s background tune: tunes on the caller's
+    /// (slow, low-priority) thread and pool.
+    pub(crate) fn load_for_tune(pth: &Path, pool: std::sync::Arc<rayon::ThreadPool>) -> Res<()> {
+        crate::auto::with_background_pool(pool, || Self::load(pth, &crate::backend::cpu_device())).map(drop)
+    }
+
+    /// The weights id [`crate::auto`] tunes `pth` under, without loading it.
+    pub(crate) fn weights_id_of(pth: &Path) -> String {
+        let id = crate::auto::file_id(pth);
+        match std::env::var_os("MUMMU_KOKORO_PRUNED") {
+            Some(p) => format!("kokoro-{id}-pruned-{}", crate::auto::file_id(Path::new(&p))),
+            None => format!("kokoro-{id}"),
+        }
     }
 
     /// The style row Kokoro uses for `n_tokens` phonemes (pads excluded) from
@@ -1347,6 +1843,7 @@ impl Kokoro {
         // 6. Decoder.
         let dc = &self.decoder;
         let f0d = dc.f0_conv.fwd(f0.clone());
+        let nn_e = nn.clone();
         let nd = dc.n_conv.fwd(nn);
         let mut x = dc.encode.fwd(
             Tensor::cat(vec![asr.clone(), f0d.clone(), nd.clone()], 1),
@@ -1364,10 +1861,15 @@ impl Kokoro {
             }
         }
         let f0_host = readback(f0)?;
+        let energy = readback(nn_e)?;
+        if let Some(r) = &self.energy_rec {
+            r.lock().expect("energy calib").extend_from_slice(&energy);
+        }
         let t2 = std::time::Instant::now();
         Ok(Front {
             x,
             f0: f0_host,
+            energy,
             durations,
             s_dec,
             frames,
@@ -1410,7 +1912,7 @@ impl Kokoro {
         let dc = &self.decoder;
         let mut rng = noise_seed.map(Rng::new);
         let har = dc.generator.source(&f.f0, rng.as_mut());
-        let pcm = readback(dc.generator.fwd(f.x, &f.s_dec, har))?;
+        let pcm = readback(dc.generator.fwd(f.x, &f.s_dec, har, &f.energy, &self.knob))?;
         debug_assert_eq!(pcm.len(), f.frames * SAMPLES_PER_FRAME);
         let tm = Timings {
             durations: f.t_dur,
@@ -1444,7 +1946,7 @@ impl Kokoro {
         let g = &self.decoder.generator;
         let mut rng = noise_seed.map(Rng::new);
         let har = g.source(&f.f0, rng.as_mut());
-        let pcm = readback(g.fwd(f.x, &f.s_dec, har))?;
+        let pcm = readback(g.fwd(f.x, &f.s_dec, har, &f.energy, &self.knob))?;
         Ok(Speech { pcm, durations: f.durations })
     }
 
@@ -1500,7 +2002,7 @@ impl Kokoro {
             let (lo, hi) = (a.saturating_sub(m), (b + m).min(steps));
             let x = f.x.clone().slice([0..1, 0..c, lo..hi]);
             let src = har[lo * UPSAMPLE..hi * UPSAMPLE].to_vec();
-            let y = readback(g.fwd(x, &f.s_dec, src))?;
+            let y = readback(g.fwd(x, &f.s_dec, src, &f.energy[lo.min(f.energy.len())..hi.min(f.energy.len())], &self.knob))?;
             let chunk = &y[(a - lo) * UPSAMPLE..(b - lo) * UPSAMPLE];
             sink(chunk);
             pcm.extend_from_slice(chunk);
@@ -1521,6 +2023,142 @@ impl Kokoro {
         &self.device
     }
 
+}
+
+/// One vocoder `AdaINResBlock1`'s parameters, on the host (for the offline
+/// distillation tool). Convs `[co, ci, k]` with weight norm folded; AdaIN
+/// affines as the style-dependent `(gamma, beta)` for a given style.
+#[doc(hidden)]
+pub struct ResBlockParams {
+    pub k: usize,
+    pub dil: [usize; 3],
+    /// Per layer `j`: (weight, bias, [co, ci, k]).
+    pub convs1: Vec<(Vec<f32>, Vec<f32>, [usize; 3])>,
+    pub convs2: Vec<(Vec<f32>, Vec<f32>, [usize; 3])>,
+    /// Per layer: (gamma, beta) for the style.
+    pub adain1: Vec<(Vec<f32>, Vec<f32>)>,
+    pub adain2: Vec<(Vec<f32>, Vec<f32>)>,
+    pub alpha1: Vec<Vec<f32>>,
+    pub alpha2: Vec<Vec<f32>>,
+}
+
+/// Header of a pruned-weights file: `u64` LE header length, this JSON, then
+/// the tensors as little-endian `f32` in order.
+#[doc(hidden)]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct PrunedHeader {
+    /// Branch-drop level the weights were fine-tuned for (see the
+    /// `kokoro.vocoder.branch_drop` knob).
+    pub branch_drop: usize,
+    /// `(resblock index, "convs1" | "convs2", layer, weight len, bias len)`.
+    pub tensors: Vec<(usize, String, usize, usize, usize)>,
+}
+
+#[doc(hidden)]
+impl Kokoro {
+    /// Distillation: for both vocoder stages, the noise branch's output and
+    /// the resblock input (`[noise0, input0, noise1, input1]`) for one
+    /// sentence (full model, as configured), and the decoder style row.
+    ///
+    /// # Errors
+    /// See [`Self::synth`].
+    pub fn distill_stage_inputs(&mut self, ids: &[u32], style: &[f32]) -> Res<(Vec<f32>, Vec<(Vec<f32>, usize, usize)>)> {
+        self.decoder.generator.capture = Some(Mutex::new(Vec::new()));
+        let r = self.synth(ids, style, 1.0, None);
+        let cap = self.decoder.generator.capture.take().map(|m| m.into_inner().expect("capture")).unwrap_or_default();
+        r?;
+        Ok((style[..STYLE_HALF].to_vec(), cap))
+    }
+
+    /// Distillation: vocoder resblock `idx` (0..6, stage `idx / 3`, kernel
+    /// 3/7/11 for `idx % 3`) with its AdaIN affines for `style`.
+    ///
+    /// # Errors
+    /// A readback fails.
+    pub fn distill_resblock(&self, idx: usize, style: &[f32]) -> Res<ResBlockParams> {
+        let b = &self.decoder.generator.resblocks[idx];
+        let s = Tensor::<2>::from_data(
+            TensorData::new(style[..STYLE_HALF].to_vec(), [1, STYLE_HALF]),
+            (&self.device, crate::backend::float_dtype(&self.device)),
+        );
+        let aff = |fc: &Linear| -> Res<(Vec<f32>, Vec<f32>)> {
+            let h = readback(linear2(fc, s.clone()))?;
+            let n = h.len() / 2;
+            Ok((h[..n].to_vec(), h[n..].to_vec()))
+        };
+        let convs = |v: &[Conv]| -> Res<Vec<(Vec<f32>, Vec<f32>, [usize; 3])>> {
+            v.iter()
+                .map(|c| {
+                    let (w, b, sh) = conv_host(c)?;
+                    Ok((w, b.unwrap_or_else(|| vec![0.0; sh[0]]), sh))
+                })
+                .collect()
+        };
+        Ok(ResBlockParams {
+            k: b.convs1[0].spec().kernel,
+            dil: [0, 1, 2].map(|j| b.convs1[j].spec().dilation),
+            convs1: convs(&b.convs1)?,
+            convs2: convs(&b.convs2)?,
+            adain1: b.adain1.iter().map(aff).collect::<Res<_>>()?,
+            adain2: b.adain2.iter().map(aff).collect::<Res<_>>()?,
+            alpha1: b.alpha_host.as_ref().map_or_else(Vec::new, |a| a[0].clone()),
+            alpha2: b.alpha_host.as_ref().map_or_else(Vec::new, |a| a[1].clone()),
+        })
+    }
+
+    /// Distillation: the vocoder tail after stage 1's resblocks, as
+    /// `(ups1 [ci, co, k] weight, bias, shape)` (stride 6, padding 3, then a
+    /// left reflection pad of 1) and `(conv_post weight, bias, shape)`
+    /// (padding 3).
+    ///
+    /// # Errors
+    /// A readback fails.
+    #[allow(clippy::type_complexity)]
+    pub fn distill_tail(&self) -> Res<[(Vec<f32>, Vec<f32>, [usize; 3]); 2]> {
+        let g = &self.decoder.generator;
+        let u = &g.ups[1];
+        let uw = u.weight();
+        let ush = uw.dims();
+        let ups = (readback(uw)?, u.bias().map(readback).transpose()?.unwrap_or_default(), ush);
+        let (w, b, sh) = conv_host(&g.conv_post)?;
+        Ok([ups, (w, b.unwrap_or_else(|| vec![0.0; sh[0]]), sh)])
+    }
+
+    /// Replace vocoder conv weights from a pruned-weights file.
+    fn apply_pruned(&mut self, path: &Path) -> Res<()> {
+        let bytes = std::fs::read(path).map_err(|e| KokoroError::Weights(format!("{}: {e}", path.display())))?;
+        let bad = |m: &str| KokoroError::Weights(format!("{}: {m}", path.display()));
+        let hl = u64::from_le_bytes(bytes.get(..8).ok_or_else(|| bad("short"))?.try_into().map_err(|_| bad("short"))?) as usize;
+        let h: PrunedHeader = serde_json::from_slice(bytes.get(8..8 + hl).ok_or_else(|| bad("header"))?).map_err(|e| bad(&e.to_string()))?;
+        let mut off = 8 + hl;
+        let mut take = |n: usize| -> Res<Vec<f32>> {
+            let b = bytes.get(off..off + 4 * n).ok_or_else(|| bad("data"))?;
+            off += 4 * n;
+            Ok(b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+        };
+        let dev = self.device.clone();
+        for (blk, which, j, wn, bn) in &h.tensors {
+            let (w, b) = (take(*wn)?, take(*bn)?);
+            let rb = self.decoder.generator.resblocks.get_mut(*blk).ok_or_else(|| bad("resblock"))?;
+            let c = match which.as_str() {
+                "convs1" => rb.convs1.get_mut(*j),
+                "convs2" => rb.convs2.get_mut(*j),
+                _ => None,
+            }
+            .ok_or_else(|| bad("conv"))?;
+            let ((ci, co), k) = (c.channels(), c.spec().kernel);
+            let sh = [co, ci, k];
+            if w.len() != sh.iter().product::<usize>() || b.len() != sh[0] {
+                return Err(bad("shape"));
+            }
+            c.set_weights(
+                upload_ct(&w, sh[0], sh[1] * sh[2], &dev).reshape(sh),
+                Some(Tensor::<1>::from_data(TensorData::new(b, [sh[0]]), (&dev, crate::backend::float_dtype(&dev)))),
+            );
+        }
+        self.branch_pin = h.branch_drop.min(2);
+        Ok(())
+    }
 }
 
 /// Read a Tang/kokoro-onnx voice pack: little-endian `f32`, `rows × 256`.

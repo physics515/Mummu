@@ -28,6 +28,13 @@ pub fn dir() -> PathBuf {
     .clone()
 }
 
+/// Where downloaded model files live: `models/` under [`dir`]. Managed by
+/// Mummu like every other cache entry; nothing to configure.
+#[must_use]
+pub fn models_dir() -> PathBuf {
+    dir().join("models")
+}
+
 fn path(key: &str) -> PathBuf {
     let safe: String = key
         .chars()

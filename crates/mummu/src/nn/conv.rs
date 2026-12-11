@@ -539,6 +539,51 @@ impl Conv {
         run(x, &self.taps, self.bias.as_ref(), &self.spec, self.spec.pads())
     }
 
+    /// Input / output channels.
+    #[must_use]
+    pub const fn channels(&self) -> (usize, usize) {
+        (self.ci, self.co)
+    }
+
+    /// The PyTorch-layout weight `[co, ci/g, k]` as a tensor.
+    #[must_use]
+    pub fn weight(&self) -> Tensor<3> {
+        let (device, dtype) = match &self.taps {
+            Taps::Depthwise { taps, .. } => (taps[0].device(), taps[0].dtype()),
+            Taps::Dense { taps, .. } => (taps[0].device(), taps[0].dtype()),
+        };
+        let cig = self.ci / self.spec.groups;
+        Tensor::<1>::from_data(
+            burn::tensor::TensorData::new(self.weight_host(), [self.co * cig * self.spec.kernel]),
+            (&device, dtype),
+        )
+        .reshape([self.co, cig, self.spec.kernel])
+    }
+
+    /// The bias `[co]`.
+    #[must_use]
+    pub fn bias(&self) -> Option<Tensor<1>> {
+        self.bias.clone()
+    }
+
+    /// Calibrated per-input-channel `max |x|`, if any.
+    #[must_use]
+    pub fn amax(&self) -> Option<&[f32]> {
+        self.amax.as_deref()
+    }
+
+    /// Replace weight `[co, ci/g, k]` and bias (same shape); drops the int8
+    /// form (re-quantise through [`crate::auto::QuantSite`]).
+    ///
+    /// # Panics
+    /// The weight's shape differs.
+    pub fn set_weights(&mut self, w: Tensor<3>, bias: Option<Tensor<1>>) {
+        assert_eq!(w.dims(), [self.co, self.ci / self.spec.groups, self.spec.kernel], "Conv::set_weights shape");
+        self.taps = Taps::of(&w, self.spec.groups).materialised();
+        self.bias = bias;
+        self.int8 = None;
+    }
+
     /// The int8 kernel, once quantised.
     #[must_use]
     pub const fn int8(&self) -> Option<&crate::flex::conv_i8::QConv1d> {
@@ -628,6 +673,10 @@ impl crate::auto::QuantSite for Conv {
 /// reshape interleaves them.
 pub struct ConvT {
     inner: Conv,
+    /// PyTorch-layout weight `[ci, co/g, k]` and bias, as loaded.
+    w: Tensor<3>,
+    b: Option<Tensor<1>>,
+    groups: usize,
     co: usize,
     k: usize,
     stride: usize,
@@ -650,6 +699,7 @@ impl ConvT {
         let (s, cig, co) = (stride, ci / groups, cog * groups);
         let u = k.div_ceil(s);
         let (device, dtype) = (w.device(), w.dtype());
+        let (w_orig, b_orig) = (w.clone(), bias.clone());
         let wt = host(w);
         // W'[o·s + r, c_local, v] = w[c, o_local, r + s·(u-1-v)].
         let mut wp = vec![0.0f32; co * s * cig * u];
@@ -670,13 +720,31 @@ impl ConvT {
         let wp = Tensor::<3>::from_data(burn::tensor::TensorData::new(wp, [co * s, cig, u]), (&device, dtype));
         let bias = bias.map(|b| b.unsqueeze_dim::<2>(1).repeat_dim(1, s).reshape([co * s]));
         let inner = Conv::new(wp, bias, ConvSpec::new(u).with_groups(groups));
-        Self { inner, co, k, stride, pad, out_pad }
+        Self { inner, w: w_orig, b: b_orig, groups, co, k, stride, pad, out_pad }
     }
 
     /// Output length for `t` input steps (PyTorch's formula, dilation 1).
     #[must_use]
     pub const fn out_len(&self, t: usize) -> usize {
         (t - 1) * self.stride + self.k + self.out_pad - 2 * self.pad
+    }
+
+    /// The PyTorch-layout weight `[ci, co/g, k]`.
+    #[must_use]
+    pub fn weight(&self) -> Tensor<3> {
+        self.w.clone()
+    }
+
+    /// The bias `[co]`.
+    #[must_use]
+    pub fn bias(&self) -> Option<Tensor<1>> {
+        self.b.clone()
+    }
+
+    /// `(stride, pad, out_pad, groups)`.
+    #[must_use]
+    pub const fn shape(&self) -> (usize, usize, usize, usize) {
+        (self.stride, self.pad, self.out_pad, self.groups)
     }
 
     /// `[b, ci, t]` → `[b, co, out_len(t)]`.
