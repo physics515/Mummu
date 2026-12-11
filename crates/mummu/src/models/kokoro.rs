@@ -36,9 +36,7 @@ use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::path::Path;
 
-use burn::tensor::module::{conv_transpose1d, conv1d};
 use crate::flex::conv_i8::Moments;
-use burn::tensor::ops::{ConvOptions, ConvTransposeOptions};
 use burn::nn::{LayerNorm, Linear};
 use burn::tensor::{Device, Int, Tensor, TensorData, activation};
 
@@ -955,17 +953,22 @@ impl Generator {
             (&device, crate::backend::float_dtype(&device)),
         )
         .reshape([1, 1, l + 2 * pad]);
-        let spec = conv1d(
+        let spec = crate::nn::conv::conv1d(
             src,
             self.stft_basis.clone(),
             None,
-            ConvOptions::new([HOP], [0], [1], 1),
+            &crate::nn::conv::ConvSpec::new(N_FFT).with_stride(HOP),
         );
         let fr = spec.dims()[2];
         let re = spec.clone().slice([0..1, 0..bins, 0..fr]);
         let im = spec.slice([0..1, bins..2 * bins, 0..fr]);
         let mag = (re.clone() * re.clone() + im.clone() * im.clone()).sqrt();
-        let har = Tensor::cat(vec![mag, im.atan2(re)], 1);
+        // atan2 is discontinuous at ±π: an imaginary part of ±rounding
+        // noise on a negative real flips the phase by 2π, and the vocoder
+        // reads raw phase. Pin that edge to +π (PyTorch's +0 convention).
+        let edge = im.clone().abs().lower_equal(mag.clone().mul_scalar(1e-4)).bool_and(re.clone().lower_elem(0.0));
+        let phase = im.atan2(re).mask_fill(edge, PI);
+        let har = Tensor::cat(vec![mag, phase], 1);
 
         for i in 0..2 {
             x = activation::leaky_relu(x, 0.1);
@@ -1004,12 +1007,7 @@ impl Generator {
         let mag = x.clone().slice([0..1, 0..bins, 0..fr]).exp();
         let ph = x.slice([0..1, bins..2 * bins, 0..fr]).sin();
         let ri = Tensor::cat(vec![mag.clone() * ph.clone().cos(), mag * ph.sin()], 1);
-        let ola = conv_transpose1d(
-            ri,
-            self.istft_basis.clone(),
-            None,
-            ConvTransposeOptions::new([HOP], [0], [0], [1], 1),
-        );
+        let ola = crate::nn::conv::ConvT::new(self.istft_basis.clone(), None, HOP, 0, 0, 1).forward(ri);
         // Window-square envelope, trim n_fft/2 each side → HOP * (frames - 1) samples.
         let full = (fr - 1) * HOP + N_FFT;
         let win = hann();
