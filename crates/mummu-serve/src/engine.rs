@@ -650,7 +650,9 @@ fn load_any(
                     AnyLm::Qwen2(qwen2::load_from_dir(&dir, device).map_err(|e| e.to_string())?)
                 }
                 Architecture::Qwen3 => {
-                    AnyLm::Qwen3(qwen3::load_from_dir(&dir, device).map_err(|e| e.to_string())?)
+                    let lm = qwen3::load_from_dir(&dir, device).map_err(|e| e.to_string())?;
+                    tune_qwen3_static(&lm, &tokenizer, &dir.join("config.json"), device);
+                    AnyLm::Qwen3(lm)
                 }
                 Architecture::Lfm2 => {
                     AnyLm::Lfm2(lfm2::load_from_dir(&dir, device).map_err(|e| e.to_string())?)
@@ -677,7 +679,9 @@ fn load_any(
                     AnyLm::Qwen2(qwen2::load_from_gguf(&path, device).map_err(|e| e.to_string())?)
                 }
                 Architecture::Qwen3 => {
-                    AnyLm::Qwen3(qwen3::load_from_gguf(&path, device).map_err(|e| e.to_string())?)
+                    let lm = qwen3::load_from_gguf(&path, device).map_err(|e| e.to_string())?;
+                    tune_qwen3_static(&lm, &tokenizer, &path, device);
+                    AnyLm::Qwen3(lm)
                 }
                 Architecture::Lfm2 => {
                     AnyLm::Lfm2(lfm2::load_from_gguf(&path, device).map_err(|e| e.to_string())?)
@@ -710,6 +714,17 @@ fn load_any(
             };
             Ok((lm, tokenizer))
         }
+    }
+}
+
+/// The static (captured) decode step is the onboarded graph's and is on
+/// only where auto measured it faster with identical tokens (cached per
+/// weights × machine, so only a first load pays the timing).
+fn tune_qwen3_static(lm: &qwen3::LoadedQwen3, tokenizer: &Tokenizer, weights: &Path, device: &Device) {
+    let Ok(enc) = tokenizer.encode(mummu::auto::LM_SAMPLE_TEXT, false) else { return };
+    match lm.tune_static(&mummu::auto::file_id(weights), enc.get_ids(), device) {
+        Ok(v) => eprintln!("[mummu-serve] static decode step: {}", if v.on { "on" } else { "off" }),
+        Err(e) => eprintln!("[mummu-serve] static decode tune skipped: {e}"),
     }
 }
 

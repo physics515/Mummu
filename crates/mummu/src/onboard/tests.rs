@@ -184,3 +184,102 @@ fn dense_moe_split_is_exact_with_every_cluster_and_settles() {
     super::moe::settle(&mut g, 0, 1.0);
     assert!(g.nodes.iter().all(|n| !matches!(&n.block, Block::Ffn { part: Some(_), .. })));
 }
+
+fn embedding_distance(a: &[f32], b: &[f32]) -> f64 {
+    let o = |r: &[f32]| crate::auto::Output::Embeddings { rows: r.to_vec(), dim: r.len() };
+    o(a).distance(&o(b))
+}
+
+/// `MiniLM` through the graph + shared pooling equals its own mean-pool
+/// forward (cosine ≥ 0.99 is auto's Embeddings bar; distance ≤ 1).
+#[test]
+fn minilm_graph_embedding_matches_the_model_forward() {
+    let device = crate::backend::cpu_device();
+    let m = crate::models::minilm::toy_for_tests(&device);
+    let g = super::ingest::minilm(&m);
+    let ids = [3u32, 7, 12, 4, 9];
+    let old = m.embed_ids(&ids, &[1.0; 5], &device).unwrap();
+    let new = host(super::pool::embed(&g, &ids, crate::embed::Pooling::Mean, true, &device));
+    let d = embedding_distance(&new, &old);
+    assert!(d <= 1.0, "distance {d}");
+    assert!(cosine(&new, &old) > 0.9999, "cosine {}", cosine(&new, &old));
+}
+
+/// A Qwen3 encoder graph pools what the hand-written trunk (the reference
+/// loop without its head) gives, for every pooling mode.
+#[test]
+fn qwen3_graph_embedding_matches_the_reference_trunk() {
+    use crate::embed::Pooling;
+    let device = crate::backend::cpu_device();
+    let m = crate::models::qwen3::toy_for_tests(&device);
+    let g = super::ingest::qwen3_stack(&m.model, &m.config, false);
+    let r = reference!(&m);
+    let ids = [3u32, 14, 15, 9, 26, 5, 1];
+    // The reference's final normed hidden states, via its logit rows with
+    // the head swapped for identity: rebuild from the loop.
+    let hidden = {
+        use burn::tensor::{Int, TensorData};
+        let t = ids.len();
+        let ids32: Vec<i32> = ids.iter().map(|&i| i32::try_from(i).unwrap()).collect();
+        let input = Tensor::<1, Int>::from_data(TensorData::new(ids32, [t]), (&device, crate::backend::int_dtype(&device)))
+            .reshape([1, t]);
+        let mut x = r.embed.forward(input);
+        let (cos, sin) = crate::nn::rope_tables(t, 0, r.shape.head_dim, r.theta, &device);
+        let mask = crate::nn::causal_mask(t, 0, &device);
+        for (n1, attn, n2, mlp) in &r.layers {
+            let mut kv = None;
+            let h = attn.forward(n1.forward(x.clone()), r.shape, &cos, &sin, Some(&mask), &mut kv);
+            x = x.add(h);
+            let h2 = n2.forward(x.clone());
+            x = x.add(mlp.forward(h2));
+        }
+        r.norm.forward(x)
+    };
+    let h = r.hidden;
+    let t = ids.len();
+    for (pooling, want) in [
+        (Pooling::LastToken, hidden.clone().narrow(1, t - 1, 1).reshape([1, h])),
+        (Pooling::Cls, hidden.clone().narrow(1, 0, 1).reshape([1, h])),
+        (Pooling::Mean, hidden.clone().sum_dim(1).reshape([1, h]).div_scalar(7.0)),
+    ] {
+        let got = host(super::pool::embed(&g, &ids, pooling, true, &device));
+        let want = host(super::pool::l2_normalize(want));
+        assert!(embedding_distance(&got, &want) <= 1.0, "{pooling:?}");
+        assert!(cosine(&got, &want) > 0.9999, "{pooling:?}: cosine {}", cosine(&got, &want));
+    }
+}
+
+/// The static step's logits equal the dynamic forward's: prefill, seed
+/// slot 0, then several steps both ways.
+#[test]
+fn static_step_logits_equal_the_dynamic_forward() {
+    use burn::tensor::{Int, TensorData};
+    let device = crate::backend::cpu_device();
+    let m = crate::models::qwen2::toy_for_tests(32, &device);
+    let g = super::ingest::qwen2(&m);
+    g.static_on.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(g.static_ok(&device));
+    let prompt = [3u32, 14, 15, 9, 26];
+    let mut cache = g.new_cache();
+    let _ = g.forward(&prompt, 0, &mut cache, &device);
+    let mut st = g.new_static(1, 64, &device);
+    g.seed_static_states(&mut st, 0, &cache.states);
+    let mut worst = 0f32;
+    for (i, tok) in [42u32, 7, 1, 33].into_iter().enumerate() {
+        let pos = prompt.len() + i;
+        let want = host(g.forward(&[tok], pos, &mut cache, &device));
+        let int = |v: Vec<i32>, n: usize| {
+            Tensor::<1, Int>::from_data(TensorData::new(v, [n]), (&device, crate::backend::int_dtype(&device)))
+        };
+        let tokens = int(vec![i32::try_from(tok).unwrap()], 1).reshape([1, 1]);
+        let positions = int(vec![i32::try_from(pos).unwrap()], 1);
+        let len = st.kv_bucket(pos + 1);
+        let got = host(g.step_static(&tokens, &positions, &mut st, len));
+        let max = want.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        worst = worst.max(max);
+        let am = |v: &[f32]| v.iter().enumerate().fold((0, f32::MIN), |b, (i, x)| if *x > b.1 { (i, *x) } else { b }).0;
+        assert_eq!(am(&want), am(&got), "step {i}: argmax differs");
+    }
+    eprintln!("static vs dynamic: worst |Δlogit| {worst:e}");
+    assert!(worst < 1e-4, "static logits drift {worst}");
+}

@@ -71,7 +71,7 @@ impl SpecCache for GraphCache {
 }
 
 /// Position tables shared by every attention node with the same `RoPE`.
-struct Positions {
+pub(super) struct Positions {
     tables: Vec<((usize, u32), (Tensor<4>, Tensor<4>))>,
     mask: Option<Tensor<4>>,
 }
@@ -87,8 +87,25 @@ impl Positions {
     }
 }
 
+/// How a walk executes: the ordinary path over a growing per-node cache,
+/// or the fixed-shape static step ([`super::static_step`]).
+pub(super) enum Exec<'a> {
+    Dynamic {
+        ids: &'a [u32],
+        past: usize,
+        cache: &'a mut GraphCache,
+        pos: Positions,
+    },
+    Static {
+        tokens: &'a Tensor<2, Int>,
+        positions: &'a Tensor<1, Int>,
+        step: &'a crate::nn::static_kv::StepInputs,
+        st: &'a mut super::static_step::GraphStatic,
+    },
+}
+
 /// What a run stops at.
-enum Until {
+pub(super) enum Until {
     /// Through the head: logits.
     Logits,
     /// Up to (not including) the head: the final hidden state.
@@ -123,12 +140,22 @@ impl Graph {
         let t = ids.len();
         assert!(t >= 1, "onboard graph: need at least one token");
         assert_eq!(cache.states.len(), self.state.len(), "onboard graph: cache from another graph");
-        let mut slots: Vec<Option<Tensor<3>>> = vec![None; self.num_slots];
-        let mut pos = Positions {
-            tables: Vec::new(),
-            // A single-token step attends to every cached key: no mask.
-            mask: (t > 1).then(|| causal_mask(t, past, device)),
+        let mut cx = Exec::Dynamic {
+            ids,
+            past,
+            cache,
+            pos: Positions {
+                tables: Vec::new(),
+                // A single-token step attends to every cached key: no mask.
+                mask: (t > 1).then(|| causal_mask(t, past, device)),
+            },
         };
+        self.walk(&mut cx, device, until)
+    }
+
+    /// One walk over the nodes, dynamic or static (see [`Exec`]).
+    pub(super) fn walk(&self, cx: &mut Exec<'_>, device: &Device, until: &Until) -> Result<Tensor<2>, Tensor<3>> {
+        let mut slots: Vec<Option<Tensor<3>>> = vec![None; self.num_slots];
         let moe_on = self.moe_on.load(Ordering::Relaxed);
         let mut last = 0;
         for n in &self.nodes {
@@ -141,23 +168,49 @@ impl Graph {
                 }
             };
             let y = match &n.block {
-                Block::Embed(e) => {
-                    let ids32: Vec<i32> =
-                        ids.iter().map(|&i| i32::try_from(i).expect("token id fits i32")).collect();
-                    let input = Tensor::<1, Int>::from_data(
-                        TensorData::new(ids32, [t]),
-                        (device, crate::backend::int_dtype(device)),
-                    )
-                    .reshape([1, t]);
-                    e.forward(input)
+                Block::Embed(e) => match cx {
+                    Exec::Dynamic { ids, .. } => {
+                        let t = ids.len();
+                        let ids32: Vec<i32> =
+                            ids.iter().map(|&i| i32::try_from(i).expect("token id fits i32")).collect();
+                        let input = Tensor::<1, Int>::from_data(
+                            TensorData::new(ids32, [t]),
+                            (device, crate::backend::int_dtype(device)),
+                        )
+                        .reshape([1, t]);
+                        e.forward(input)
+                    }
+                    Exec::Static { tokens, .. } => e.forward((*tokens).clone()),
+                },
+                Block::PosEmbed { pos, types } => {
+                    let x = arg(0);
+                    let at = match cx {
+                        Exec::Dynamic { ids, past, .. } => Tensor::<1, Int>::arange(
+                            i64::try_from(*past).expect("position fits i64")
+                                ..i64::try_from(*past + ids.len()).expect("position fits i64"),
+                            device,
+                        )
+                        .reshape([1, ids.len()]),
+                        Exec::Static { positions, .. } => {
+                            let k = positions.dims()[0];
+                            (*positions).clone().reshape([k, 1])
+                        }
+                    };
+                    let [b, tt] = at.dims();
+                    let x = x.add(pos.forward(at));
+                    match types {
+                        Some(ty) => x.add(ty.forward(Tensor::<2, Int>::zeros([b, tt], device))),
+                        None => x,
+                    }
                 }
+                Block::Gelu => burn::tensor::activation::gelu(arg(0)),
                 Block::RmsNorm(m) => m.forward(arg(0)),
                 Block::LayerNorm(m) => m.forward(arg(0)),
                 Block::Linear(l) => crate::nn::linear(l, arg(0)),
-                Block::Attn { attn, kind, shape, rope, state, .. } => match kind {
-                    AttnKind::Causal => {
+                Block::Attn { attn, kind, shape, rope, state, .. } => match (kind, &mut *cx) {
+                    (AttnKind::Causal, Exec::Dynamic { ids, past, cache, pos }) => {
                         let r = rope.expect("causal attention carries its RoPE");
-                        let (cos, sin) = pos.get(r.dim, r.theta, t, past, device).clone();
+                        let (cos, sin) = pos.get(r.dim, r.theta, ids.len(), *past, device).clone();
                         let NodeState::Kv(kv) = &mut cache.states[*state] else { unreachable!("checked by finalize") };
                         attn.forward_folded(
                             arg(0),
@@ -167,16 +220,25 @@ impl Graph {
                             None,
                         )
                     }
-                    AttnKind::Bidirectional => attn.forward_bidirectional(arg(0), *shape, None),
+                    (AttnKind::Causal, Exec::Static { step, st, .. }) => {
+                        attn.forward_static(arg(0), *shape, step, st.kv_layer(*state))
+                    }
+                    (AttnKind::Bidirectional, _) => attn.forward_bidirectional(arg(0), *shape, None),
                 },
-                Block::Delta { net, cfg, state } => {
-                    let NodeState::Delta(d) = &mut cache.states[*state] else { unreachable!("checked by finalize") };
-                    net.forward(arg(0), cfg, d, None)
-                }
-                Block::ShortConv { conv, kernel, state } => {
-                    let NodeState::Conv(c) = &mut cache.states[*state] else { unreachable!("checked by finalize") };
-                    conv.forward(arg(0), *kernel, c)
-                }
+                Block::Delta { net, cfg, state } => match cx {
+                    Exec::Dynamic { cache, .. } => {
+                        let NodeState::Delta(d) = &mut cache.states[*state] else { unreachable!("checked by finalize") };
+                        net.forward(arg(0), cfg, d, None)
+                    }
+                    Exec::Static { st, .. } => net.forward_static(arg(0), cfg, st.delta(*state), None),
+                },
+                Block::ShortConv { conv, kernel, state } => match cx {
+                    Exec::Dynamic { cache, .. } => {
+                        let NodeState::Conv(c) = &mut cache.states[*state] else { unreachable!("checked by finalize") };
+                        conv.forward(arg(0), *kernel, c)
+                    }
+                    Exec::Static { .. } => unreachable!("static_ok refuses conv state"),
+                },
                 Block::Ffn { dense, part } => match dense {
                     Some(m) if !(moe_on && part.is_some()) => m.forward(arg(0)),
                     _ => {
@@ -201,7 +263,13 @@ impl Graph {
                     if matches!(until, Until::Hidden) {
                         return Err(x);
                     }
-                    let rows = crate::models::logit_rows(x, self.hidden);
+                    let rows = match cx {
+                        Exec::Dynamic { .. } => crate::models::logit_rows(x, self.hidden),
+                        Exec::Static { .. } => {
+                            let k = x.dims()[0];
+                            x.reshape([k, self.hidden])
+                        }
+                    };
                     return Ok(match head {
                         Head::Linear(l) => crate::nn::linear2(l, rows),
                         Head::Tied => rows.matmul(self.embed_weight().swap_dims(0, 1)),
@@ -227,6 +295,42 @@ impl Graph {
         match self.run(ids, past, cache, device, &Until::Hidden) {
             Err(h) => h,
             Ok(_) => unreachable!("Until::Hidden never returns logits"),
+        }
+    }
+}
+
+impl Graph {
+    /// Logits of the head restricted to vocabulary `rows`: `hidden`
+    /// `[n, hidden]` → `[n, rows.len()]` (a reranker reads two tokens, not
+    /// the vocabulary).
+    ///
+    /// # Panics
+    /// No head, empty `rows`, or a row outside the vocabulary.
+    #[must_use]
+    pub fn head_rows(&self, hidden: Tensor<2>, rows: &[u32], device: &Device) -> Tensor<2> {
+        assert!(!rows.is_empty(), "head_rows: no rows");
+        assert!(
+            rows.iter().all(|&r| usize::try_from(r).is_ok_and(|r| r < self.vocab)),
+            "head_rows: a row is outside the vocabulary ({})",
+            self.vocab
+        );
+        let idx: Vec<i32> = rows.iter().map(|&r| i32::try_from(r).expect("row fits i32")).collect();
+        let idx = Tensor::<1, Int>::from_data(
+            TensorData::new(idx, [rows.len()]),
+            (device, crate::backend::int_dtype(device)),
+        );
+        let head = self
+            .nodes
+            .iter()
+            .find_map(|n| match &n.block {
+                Block::Head(h) => Some(h),
+                _ => None,
+            })
+            .expect("head_rows: the graph has no head");
+        match head {
+            // burn's Linear stores [d_in, d_out] = [hidden, vocab].
+            Head::Linear(l) => hidden.matmul(l.weight.val().select(1, idx)),
+            Head::Tied => hidden.matmul(self.embed_weight().select(0, idx).swap_dims(0, 1)),
         }
     }
 }

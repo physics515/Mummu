@@ -17,6 +17,8 @@
 pub mod ingest;
 pub mod ir;
 pub mod moe;
+pub mod pool;
+pub mod static_step;
 pub mod run;
 
 pub use ir::{AttnKind, Block, Graph, Head, Modality, Node, Origin, Slot, StateKind};

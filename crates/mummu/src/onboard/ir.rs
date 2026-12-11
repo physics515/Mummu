@@ -85,6 +85,9 @@ pub enum Dir {
 pub enum Block {
     /// Token ids → `[1, t, hidden]` (the graph's input).
     Embed(Embedding),
+    /// Learned absolute positions (and token-type 0) added to the input:
+    /// BERT-style encoders.
+    PosEmbed { pos: Embedding, types: Option<Embedding> },
     RmsNorm(RmsNorm),
     LayerNorm(LayerNorm),
     Linear(Linear),
@@ -125,6 +128,8 @@ pub enum Block {
     },
     Add,
     Mul,
+    /// Exact (erf) `GELU`.
+    Gelu,
     /// The lm head over the last (or every, under `logit_rows`) position:
     /// the graph's output, `[rows, vocab]`.
     Head(Head),
@@ -150,6 +155,8 @@ impl Block {
     pub const fn name(&self) -> &'static str {
         match self {
             Self::Embed(_) => "embed",
+            Self::PosEmbed { .. } => "pos_embed",
+            Self::Gelu => "gelu",
             Self::RmsNorm(_) => "rms_norm",
             Self::LayerNorm(_) => "layer_norm",
             Self::Linear(_) => "linear",
@@ -202,6 +209,8 @@ pub struct Node {
 pub enum Modality {
     /// Token ids in, next-token logits out.
     CausalLm,
+    /// Token ids in, final hidden states out (no head): embedders.
+    Encoder,
 }
 
 /// A whole model.
@@ -214,9 +223,14 @@ pub struct Graph {
     pub hidden: usize,
     pub vocab: usize,
     pub eos: Vec<u32>,
+    /// Trained context length, when the checkpoint says.
+    pub max_positions: Option<usize>,
     /// FFN nodes run their [`PartFfn`] (when they have one) instead of the
     /// dense block — the dense→MoE knob.
     pub moe_on: Arc<AtomicBool>,
+    /// The static (captured) decode step is allowed — set by
+    /// [`super::static_step::tune`] when it measures faster.
+    pub static_on: Arc<AtomicBool>,
 }
 
 impl Graph {
@@ -231,7 +245,9 @@ impl Graph {
             hidden,
             vocab,
             eos,
+            max_positions: None,
             moe_on: Arc::new(AtomicBool::new(false)),
+            static_on: Arc::new(AtomicBool::new(false)),
         }
     }
 
