@@ -729,11 +729,24 @@ fn load_olmoe_gguf(
             // tiered across every device present.
             clear_tiers();
             let pool = build_tiered_experts(&pack_dir, backend, cpu_only)?;
-            AnyLm::Olmoe(
-                olmoe::load_trunk_from_pack(&pack_dir, device)
-                    .map_err(|e| e.to_string())?
-                    .with_pool(pool),
-            )
+            let lm = olmoe::load_trunk_from_pack(&pack_dir, device)
+                .map_err(|e| e.to_string())?
+                .with_pool(pool);
+            // The pooled MoE's auto knobs (top-k, and for staging pools
+            // lookahead prefetch / miss split / hot placement).
+            if let Ok(tok) = mummu::tokenizer::tokenizer_from_gguf(
+                &GgufFile::open(path).map_err(|e| e.to_string())?,
+            ) && let Ok(enc) = tok.encode(mummu::auto::LM_SAMPLE_TEXT, false)
+                && let Err(e) = lm.auto_tune(
+                    &mummu::auto::file_id(path),
+                    enc.get_ids().to_vec(),
+                    device,
+                    mummu::auto::mem_available_bytes().map_or(0, |b| b / 4),
+                )
+            {
+                eprintln!("[mummu-serve] olmoe auto-tune skipped: {e}");
+            }
+            AnyLm::Olmoe(lm)
         } else {
             // Pack path: experts pre-quantized per member, all
             // on this backend at the planned level.
@@ -2319,7 +2332,10 @@ fn build_tiered_experts(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_ref()
         .filter(|r| r.pack_dir == pack_dir && r.hotness.len() == costs.len())
-        .map_or_else(Vec::new, |r| r.hotness.clone());
+        .map(|r| r.hotness.clone())
+        // A fresh process: start from the hotness persisted for this pack.
+        .or_else(|| mummu::nn::moe_adapt::saved_hotness(&hotness_id(pack_dir), costs.len()))
+        .unwrap_or_default();
     let planner_devices: Vec<mummu::tier::TierDevice> =
         devices.iter().map(|(_, d)| d.clone()).collect();
     let plan = mummu::tier::plan_tiers(&planner_devices, &costs, &hotness)?;
@@ -2429,25 +2445,26 @@ struct ExpertMoves {
     pending: usize,
 }
 
-/// Fold the routing hits into the hotness, re-plan, and take the first
-/// [`MAX_MOVES`] moves onto the runtime's plan. `None` when nothing moves.
+/// Fold the routing hits into the hotness (persisted per pack), re-plan,
+/// and take the first [`mummu::nn::moe_adapt::MAX_MOVES`] moves onto the
+/// runtime's plan — the library's re-tier loop, with its hysteresis.
+/// `None` when nothing is worth moving.
 fn plan_expert_moves(rt: &mut TierRuntime) -> Result<Option<ExpertMoves>, String> {
-    const MAX_MOVES: usize = 16;
-    const ALPHA: f64 = 0.3;
     let hits = rt.pool.take_hits();
-    mummu::tier::smooth_hotness(&mut rt.hotness, &hits, ALPHA);
-    let planner_devices: Vec<mummu::tier::TierDevice> =
-        rt.devices.iter().map(|(_, d)| d.clone()).collect();
-    let next = mummu::tier::plan_tiers(&planner_devices, &rt.costs, &rt.hotness)?;
-    let mut moves = rt.plan.diff(&next);
-    if moves.is_empty() {
+    let mut retier = mummu::nn::moe_adapt::Retier {
+        devices: rt.devices.iter().map(|(_, d)| d.clone()).collect(),
+        costs: std::mem::take(&mut rt.costs),
+        hotness: std::mem::take(&mut rt.hotness),
+        plan: rt.plan.clone(),
+        id: Some(hotness_id(&rt.pack_dir)),
+    };
+    let planned = retier.plan_moves(&hits);
+    rt.costs = retier.costs;
+    rt.hotness = retier.hotness;
+    rt.plan = retier.plan;
+    let Some(mummu::nn::moe_adapt::Moves { moves, pending }) = planned? else {
         return Ok(None);
-    }
-    let pending = moves.len().saturating_sub(MAX_MOVES);
-    moves.truncate(MAX_MOVES);
-    for &(i, t) in &moves {
-        rt.plan.tiers[i] = t;
-    }
+    };
     Ok(Some(ExpertMoves {
         pack_dir: rt.pack_dir.clone(),
         pool: rt.pool.clone(),
@@ -2456,6 +2473,13 @@ fn plan_expert_moves(rt: &mut TierRuntime) -> Result<Option<ExpertMoves>, String
         moves,
         pending,
     }))
+}
+
+/// The persistence id of a pack's routing hotness.
+fn hotness_id(pack_dir: &Path) -> String {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&pack_dir, &mut h);
+    format!("pack-{:016x}", std::hash::Hasher::finish(&h))
 }
 
 fn rebalance_inner() -> Result<(), String> {
@@ -2479,13 +2503,9 @@ fn rebalance_inner() -> Result<(), String> {
     };
     let pack = mummu::pack::Pack::open(&pack_dir)?;
     let started = Instant::now();
-    let n = moves.len();
-    for (flat, tier) in moves {
-        let (layer, index) = (flat / epl, flat % epl);
-        let next = load_expert_on(devices[tier.device].0, &pack, layer, index, tier)?;
-        let old = pool.swap(layer, index, next);
-        drop(old);
-    }
+    let n = mummu::nn::moe_adapt::apply_moves(&pool, epl, &moves, &mut |layer, index, tier| {
+        load_expert_on(devices[tier.device].0, &pack, layer, index, tier)
+    })?;
     eprintln!(
         "[mummu-serve] re-tiered {n} experts in {:.1}s ({pending} more pending)",
         started.elapsed().as_secs_f32()

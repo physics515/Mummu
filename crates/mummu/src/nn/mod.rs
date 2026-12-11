@@ -27,6 +27,7 @@ pub use linear::{linear, linear2, linear_from};
 pub use norm::{layer_norm_from, norm_last};
 pub use mlp::{SwiGluMlp, SwiGluMlpConfig};
 pub mod hadamard;
+pub mod moe_adapt;
 pub mod packed_gemv;
 pub mod refarith;
 pub use moe::{
