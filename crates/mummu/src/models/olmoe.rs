@@ -32,7 +32,11 @@ use std::path::Path;
 use burn::module::Module;
 use burn::nn::{Embedding, EmbeddingConfig, Linear, LinearConfig, RmsNorm, RmsNormConfig};
 use burn::store::{ModuleAdapter, PyTorchToBurnAdapter, SafetensorsStore};
-use burn::tensor::{Device, Int, Tensor, TensorData};
+use burn::tensor::{Device, Tensor, TensorData};
+#[cfg(test)]
+use burn::tensor::Int;
+#[cfg(test)]
+use crate::nn::{HeadShape, causal_mask, rope_tables};
 
 use crate::attn_config::{RopeScaling, check_sliding_window, sliding_window_from_gguf};
 use crate::gguf::{GgufFile, GgufMap, GgufTensorInfo, GgufValue};
@@ -43,8 +47,8 @@ use crate::import::{
 use crate::models::CausalLm;
 use crate::models::qwen2::{EosIds, gguf_f32, gguf_usize};
 use crate::nn::{
-    ExpertPool, ExpertWeights, GqaAttention, GqaAttentionConfig, HeadShape, LayerKv, MoeFfn,
-    SparseMoeConfig, SparseMoePerExpert, causal_mask, rope_tables,
+    ExpertPool, ExpertWeights, GqaAttention, GqaAttentionConfig, LayerKv, MoeFfn,
+    SparseMoeConfig, SparseMoePerExpert,
 };
 use crate::safetensors::{Fuse, fuse_checkpoint_to_file};
 
@@ -262,6 +266,15 @@ pub struct LoadedOlmoe {
     /// or pack load (self-contained: EOS rides the GGUF metadata).
     pub tokenizer_config: Option<crate::tok_config::TokenizerConfig>,
     pub pool: Option<std::sync::Arc<ExpertPool>>,
+    /// The onboarded graph (built on first use; shares these weights).
+    pub graph: std::sync::OnceLock<crate::onboard::Graph>,
+}
+
+impl LoadedOlmoe {
+    /// The model as an onboarded graph — the path every forward runs.
+    pub fn onboarded(&self) -> &crate::onboard::Graph {
+        self.graph.get_or_init(|| crate::onboard::ingest::olmoe(self))
+    }
 }
 
 /// How a skeleton holds its experts until the loader fills them.
@@ -430,6 +443,7 @@ pub fn load_from_gguf(path: &Path, device: &Device) -> Result<LoadedOlmoe, Impor
         config,
         tokenizer_config: None,
         pool: None,
+        graph: std::sync::OnceLock::new(),
     })
 }
 
@@ -549,6 +563,7 @@ pub fn load_from_dir(dir: &Path, device: &Device) -> Result<LoadedOlmoe, ImportE
         config,
         tokenizer_config,
         pool: None,
+        graph: std::sync::OnceLock::new(),
     })
 }
 
@@ -570,6 +585,14 @@ impl CausalLm for LoadedOlmoe {
         cache: &mut Self::Cache,
         device: &Device,
     ) -> Tensor<2> {
+        crate::onboard::run::forward_kv(self.onboarded(), new_ids, past, cache, device)
+    }
+}
+
+/// The hand-written forward the graph replaced — the parity reference.
+#[cfg(test)]
+impl LoadedOlmoe {
+    fn forward_reference(&self, new_ids: &[u32], past: usize, cache: &mut Vec<LayerKv>, device: &Device) -> Tensor<2> {
         let t = new_ids.len();
         assert!(t >= 1, "OLMoE forward: need at least one token");
         assert!(
@@ -642,12 +665,28 @@ mod tests {
     fn speculative_greedy_equals_plain_greedy() {
         let device = crate::backend::cpu_device();
         let cfg = toy_config_without_eos();
-        let m = LoadedOlmoe { model: build(&cfg, true, Experts::Fused, &device), config: cfg, tokenizer_config: None, pool: None };
+        let m = LoadedOlmoe { model: build(&cfg, true, Experts::Fused, &device), config: cfg, tokenizer_config: None, pool: None, graph: std::sync::OnceLock::new() };
         let (drafted, kept) = crate::decode::spec_check::greedy_identical(&m, 40);
         assert!(drafted > 0, "prompt lookup must have drafted");
         eprintln!("olmoe toy: drafted {drafted}, kept {kept}");
     }
     use crate::gguf::{GgmlType, GgufTensorInfo};
+
+    /// The graph forward (the checkpoint's own MoE as a graph node) is
+    /// bit-identical to the hand-written one: prefill and decode.
+    #[test]
+    fn graph_forward_matches_reference() {
+        let device = crate::backend::cpu_device();
+        let cfg = toy_config();
+        let m = LoadedOlmoe { model: build(&cfg, true, Experts::Fused, &device), config: cfg, tokenizer_config: None, pool: None, graph: std::sync::OnceLock::new() };
+        let v = |t: Tensor<2>| t.into_data().convert::<f32>().try_to_vec::<f32>().unwrap();
+        let (mut a, mut b) = (m.new_cache(), m.new_cache());
+        let prompt = [3u32, 14, 15, 9, 26];
+        assert_eq!(v(m.forward_reference(&prompt, 0, &mut a, &device)), v(m.forward(&prompt, 0, &mut b, &device)));
+        for (i, t) in [42u32, 5, 17].into_iter().enumerate() {
+            assert_eq!(v(m.forward_reference(&[t], 5 + i, &mut a, &device)), v(m.forward(&[t], 5 + i, &mut b, &device)), "decode {i}");
+        }
+    }
 
     /// A synthetic toy `MoE` config: 4 experts, top-2, MHA, untied head.
     fn toy_config() -> OlmoeConfig {
@@ -741,6 +780,7 @@ mod tests {
             config: cfg,
             tokenizer_config: None,
             pool: None,
+            graph: std::sync::OnceLock::new(),
         };
 
         let prompt: Vec<u32> = vec![3, 14, 15, 9, 26];
@@ -779,6 +819,7 @@ mod tests {
             config: cfg.clone(),
             tokenizer_config: None,
             pool: None,
+            graph: std::sync::OnceLock::new(),
         };
         let mut split = build(&cfg, true, Experts::PerExpert, &device);
         split.embed_tokens = fused.model.embed_tokens.clone();
@@ -807,6 +848,7 @@ mod tests {
             config: cfg,
             tokenizer_config: None,
             pool: None,
+            graph: std::sync::OnceLock::new(),
         };
         let prompt = [3u32, 14, 15, 9, 26];
         let run = |m: &LoadedOlmoe| {
@@ -837,6 +879,7 @@ mod tests {
             config: cfg.clone(),
             tokenizer_config: None,
             pool: None,
+            graph: std::sync::OnceLock::new(),
         };
         let mut split = build(&cfg, true, Experts::PerExpert, &device);
         split.embed_tokens = fused.model.embed_tokens.clone();
@@ -868,7 +911,7 @@ mod tests {
             );
         }
         let pool = Arc::new(ExpertPool::new(rows));
-        let pooled = LoadedOlmoe { model: split, config: cfg, tokenizer_config: None, pool: None }
+        let pooled = LoadedOlmoe { model: split, config: cfg, tokenizer_config: None, pool: None, graph: std::sync::OnceLock::new() }
             .with_pool(Arc::clone(&pool));
         let prompt = [3u32, 14, 15, 9, 26];
         let run = |m: &LoadedOlmoe| {
@@ -1027,6 +1070,7 @@ mod tests {
             config: cfg,
             tokenizer_config: None,
             pool: None,
+            graph: std::sync::OnceLock::new(),
         };
         let out = loaded
             .greedy_generate(&[1, 2, 3], 4, &device)
@@ -1513,6 +1557,7 @@ pub fn load_from_gguf_quantized(
         config,
         tokenizer_config: None,
         pool: None,
+        graph: std::sync::OnceLock::new(),
     })
 }
 
@@ -1648,6 +1693,7 @@ fn load_from_pack_inner(
         config,
         tokenizer_config: None,
         pool: None,
+        graph: std::sync::OnceLock::new(),
     })
 }
 
@@ -1796,6 +1842,7 @@ impl LoadedOlmoe {
             "an expert pool needs a per-expert model (pack or quantized GGUF load)"
         );
         self.pool = Some(pool);
+        self.graph = std::sync::OnceLock::new();
         self
     }
 
