@@ -450,9 +450,12 @@ mod vnni {
 
     #[inline(always)]
     unsafe fn hsum(v: __m256i) -> i32 {
-        let s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
-        let s = _mm_hadd_epi32(s, s);
-        _mm_cvtsi128_si32(_mm_hadd_epi32(s, s))
+        // SAFETY: only called from `dot4`, compiled with AVX2.
+        unsafe {
+            let s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+            let s = _mm_hadd_epi32(s, s);
+            _mm_cvtsi128_si32(_mm_hadd_epi32(s, s))
+        }
     }
 
     /// AVX-512 VNNI (256-bit `vpdpbusd`): `u8 × i8`. `x` is made unsigned by

@@ -42,6 +42,9 @@ fn main() {
     model.set_half_vocoder(half);
     let int8 = std::env::var_os("KOKORO_INT8").is_some();
     model.set_int8_vocoder(int8).expect("int8");
+    model
+        .set_int8_decoder(std::env::var_os("KOKORO_INT8_DECODER").is_some())
+        .expect("int8 decoder");
     let voice = read_voice(Path::new(&a[2])).expect("voice");
     let load = t0.elapsed().as_secs_f64();
     let t = Instant::now();

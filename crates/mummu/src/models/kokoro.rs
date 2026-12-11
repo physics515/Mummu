@@ -551,6 +551,15 @@ impl AdainResBlk {
         })
     }
 
+    fn set_int8(&mut self, on: bool) -> Res<()> {
+        self.conv1.set_int8(on)?;
+        self.conv2.set_int8(on)?;
+        if let Some(c) = &mut self.conv1x1 {
+            c.set_int8(on)?;
+        }
+        Ok(())
+    }
+
     fn fwd(&self, x: Tensor<3>, s: &Tensor<2>) -> Tensor<3> {
         let mut r = activation::leaky_relu(adain(&self.norm1, x.clone(), s), 0.2);
         if let Some(p) = &self.pool {
@@ -1592,6 +1601,23 @@ impl Kokoro {
     /// A weight readback fails.
     pub fn set_int8_vocoder(&mut self, on: bool) -> Res<()> {
         self.decoder.generator.set_int8(on)
+    }
+
+    /// The int8 host kernel for the decoder blocks' stride-1 convolutions
+    /// (after the durations, so these stay exact). **Fails the parity gate**
+    /// with the int8 vocoder (SNR 18.5 dB < 20 on sentence 0; with the F0/
+    /// energy blocks too, 7.5 dB), for twice-faster decoder blocks.
+    /// Experimental, off by default.
+    ///
+    /// # Errors
+    /// A weight readback fails.
+    pub fn set_int8_decoder(&mut self, on: bool) -> Res<()> {
+        let d = &mut self.decoder;
+        d.encode.set_int8(on)?;
+        for b in &mut d.decode {
+            b.set_int8(on)?;
+        }
+        Ok(())
     }
 }
 
