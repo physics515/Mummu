@@ -54,17 +54,31 @@ fn main() {
         )
         .expect("warm-up");
     let warm = t.elapsed().as_secs_f64();
-    let (mut synth, mut audio, mut first) = (0.0, 0.0, 0.0);
+    let (mut synth, mut audio, mut first, mut first_audio) = (0.0, 0.0, 0.0, 0.0);
+    // `KOKORO_STREAM=N`: stream the vocoder, first window N steps.
+    let stream: Option<usize> = std::env::var("KOKORO_STREAM").ok().map(|v| v.parse().expect("KOKORO_STREAM"));
     for (i, ids) in lines[1..].iter().enumerate() {
         let t = Instant::now();
-        let (s, tm) = model
-            .synth_timed(
+        let mut first_chunk = None;
+        let (s, tm) = match stream {
+            Some(n) => model.synth_stream(
                 ids,
                 Kokoro::style_row(&voice, ids.len()),
                 speed,
                 Some(i as u64),
-            )
-            .expect("synth");
+                n,
+                |_| {
+                    first_chunk.get_or_insert_with(|| t.elapsed().as_secs_f64());
+                },
+            ),
+            None => model.synth_timed(
+                ids,
+                Kokoro::style_row(&voice, ids.len()),
+                speed,
+                Some(i as u64),
+            ),
+        }
+        .expect("synth");
         let dt = t.elapsed().as_secs_f64();
         let secs = s.pcm.len() as f64 / f64::from(SAMPLE_RATE);
         println!(
@@ -76,12 +90,13 @@ fn main() {
         );
         if i == 0 {
             first = dt;
+            first_audio = first_chunk.unwrap_or(dt);
         }
         synth += dt;
         audio += secs;
     }
     println!(
-        "mummu {}{} speed {speed}: load {load:.2}s warm-up {warm:.2}s first {first:.2}s RTF {:.2} ({audio:.1}s audio)",
+        "mummu {}{} speed {speed}: load {load:.2}s warm-up {warm:.2}s first {first:.2}s first-audio {first_audio:.2}s RTF {:.2} ({audio:.1}s audio) peak-rss {}",
         a[4],
         if half {
             " f16-vocoder"
@@ -90,6 +105,19 @@ fn main() {
         } else {
             ""
         },
-        synth / audio
+        synth / audio,
+        peak_rss()
     );
+}
+
+/// Peak resident memory (`VmHWM`), where `/proc` has it.
+fn peak_rss() -> String {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmHWM:"))
+                .map(|l| l["VmHWM:".len()..].trim().to_string())
+        })
+        .unwrap_or_else(|| "n/a".into())
 }

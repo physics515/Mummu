@@ -1291,6 +1291,19 @@ pub struct Speech {
     pub durations: Vec<u32>,
 }
 
+/// Context steps on each side of a [`Kokoro::synth_stream`] window.
+pub const STREAM_MARGIN: usize = 32;
+
+struct Front {
+    x: Tensor<3>,
+    f0: Vec<f32>,
+    durations: Vec<u32>,
+    s_dec: Tensor<2>,
+    frames: usize,
+    t_dur: f64,
+    t_pros: f64,
+}
+
 /// Where the time went in one [`Kokoro::synth_timed`] call (seconds).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Timings {
@@ -1376,19 +1389,10 @@ impl Kokoro {
             .map(|(s, _)| s)
     }
 
-    /// [`Self::synth`] with a per-stage time split.
-    ///
-    /// # Errors
-    ///
-    /// See [`Self::synth`].
+    /// Everything before the vocoder: decoder features `[1, C, 2F]`, F0 on the
+    /// host, durations, the decoder style, and the stage times.
     #[allow(clippy::too_many_lines)]
-    pub fn synth_timed(
-        &self,
-        ids: &[u32],
-        style: &[f32],
-        speed: f32,
-        noise_seed: Option<u64>,
-    ) -> Res<(Speech, Timings)> {
+    fn front(&self, ids: &[u32], style: &[f32], speed: f32) -> Res<Front> {
         if style.len() != STYLE_DIM {
             return Err(KokoroError::Input(format!(
                 "style has {} floats, want {STYLE_DIM}",
@@ -1484,17 +1488,96 @@ impl Kokoro {
         }
         let f0_host = readback(f0)?;
         let t2 = std::time::Instant::now();
+        Ok(Front {
+            x,
+            f0: f0_host,
+            durations,
+            s_dec,
+            frames,
+            t_dur: (t1 - t0).as_secs_f64(),
+            t_pros: (t2 - t1).as_secs_f64(),
+        })
+    }
+    /// [`Self::synth`] with a per-stage time split.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::synth`].
+    pub fn synth_timed(
+        &self,
+        ids: &[u32],
+        style: &[f32],
+        speed: f32,
+        noise_seed: Option<u64>,
+    ) -> Res<(Speech, Timings)> {
+        let f = self.front(ids, style, speed)?;
+        let t2 = std::time::Instant::now();
+        let dc = &self.decoder;
         let mut rng = noise_seed.map(Rng::new);
-        let har = dc.generator.source(&f0_host, rng.as_mut());
-        let pcm = readback(dc.generator.fwd(x, &s_dec, har))?;
-        let t3 = std::time::Instant::now();
-        debug_assert_eq!(pcm.len(), frames * SAMPLES_PER_FRAME);
+        let har = dc.generator.source(&f.f0, rng.as_mut());
+        let pcm = readback(dc.generator.fwd(f.x, &f.s_dec, har))?;
+        debug_assert_eq!(pcm.len(), f.frames * SAMPLES_PER_FRAME);
         let tm = Timings {
-            durations: (t1 - t0).as_secs_f64(),
-            prosody: (t2 - t1).as_secs_f64(),
-            vocoder: (t3 - t2).as_secs_f64(),
+            durations: f.t_dur,
+            prosody: f.t_pros,
+            vocoder: t2.elapsed().as_secs_f64(),
         };
-        Ok((Speech { pcm, durations }, tm))
+        Ok((Speech { pcm, durations: f.durations }, tm))
+    }
+
+    /// [`Self::synth`], handing PCM to `sink` as the vocoder produces it, so
+    /// playback can start after the first chunk instead of the whole
+    /// sentence. The vocoder runs on windows of decoder steps (300 samples
+    /// each): the first `first` steps, then doubling up to 512, each with
+    /// [`STREAM_MARGIN`] steps of context on both sides that are cropped.
+    /// The harmonic source is built once for the whole sentence, so phases
+    /// and noise match [`Self::synth`]. Audio differs from it only through
+    /// the vocoder's instance norms (AdaIN), which see a window instead of
+    /// the sentence: **not parity-clean**. On the golden set a 40–400-step
+    /// first window gives SNR 4–11 dB, spectral convergence 0.16–0.26 against
+    /// the reference (`tests/parity_kokoro.rs`, `MUMMU_KOKORO_STREAM`); with
+    /// a window covering the sentence the output equals [`Self::synth`].
+    /// Experimental.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::synth`].
+    pub fn synth_stream(
+        &self,
+        ids: &[u32],
+        style: &[f32],
+        speed: f32,
+        noise_seed: Option<u64>,
+        first: usize,
+        mut sink: impl FnMut(&[f32]),
+    ) -> Res<(Speech, Timings)> {
+        let f = self.front(ids, style, speed)?;
+        let t2 = std::time::Instant::now();
+        let g = &self.decoder.generator;
+        let mut rng = noise_seed.map(Rng::new);
+        let har = g.source(&f.f0, rng.as_mut());
+        let [_, c, steps] = f.x.dims();
+        let m = STREAM_MARGIN;
+        let mut pcm = Vec::with_capacity(steps * UPSAMPLE);
+        let (mut a, mut len) = (0, first.max(1));
+        while a < steps {
+            let b = if steps - a <= len + len / 2 { steps } else { a + len };
+            let (lo, hi) = (a.saturating_sub(m), (b + m).min(steps));
+            let x = f.x.clone().slice([0..1, 0..c, lo..hi]);
+            let src = har[lo * UPSAMPLE..hi * UPSAMPLE].to_vec();
+            let y = readback(g.fwd(x, &f.s_dec, src))?;
+            let chunk = &y[(a - lo) * UPSAMPLE..(b - lo) * UPSAMPLE];
+            sink(chunk);
+            pcm.extend_from_slice(chunk);
+            a = b;
+            len = (len * 2).min(512);
+        }
+        let tm = Timings {
+            durations: f.t_dur,
+            prosody: f.t_pros,
+            vocoder: t2.elapsed().as_secs_f64(),
+        };
+        Ok((Speech { pcm, durations: f.durations }, tm))
     }
 
     /// The device this model lives on.

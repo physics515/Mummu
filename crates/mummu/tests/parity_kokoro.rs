@@ -16,7 +16,8 @@
 //!
 //! `MUMMU_KOKORO_GPU=1` runs the same gate on wgpu; `MUMMU_KOKORO_HALF=1`
 //! runs it with the vocoder's convolutions in f16, `MUMMU_KOKORO_INT8=1` with
-//! its stride-1 convolutions on the int8 host kernel.
+//! its stride-1 convolutions on the int8 host kernel. `MUMMU_KOKORO_STREAM=N`
+//! runs [`Kokoro::synth_stream`] with an `N`-step first window instead.
 //!
 //! Gate: durations **identical** on every sentence; audio within
 //! [`MAX_ABS`] sample-wise and SNR ≥ [`MIN_SNR_DB`] against the reference.
@@ -103,7 +104,16 @@ fn kokoro_matches_pytorch_fp32() {
             .map(|t| t.parse().expect("id"))
             .collect();
         let style = Kokoro::style_row(&voice, ids.len());
-        let out = model.synth(&ids, style, 1.0, Some(SEED)).expect("synth");
+        let out = match std::env::var("MUMMU_KOKORO_STREAM") {
+            Ok(n) => {
+                let n: usize = n.parse().expect("MUMMU_KOKORO_STREAM steps");
+                model
+                    .synth_stream(&ids, style, 1.0, Some(SEED), n, |_| {})
+                    .expect("synth")
+                    .0
+            }
+            Err(_) => model.synth(&ids, style, 1.0, Some(SEED)).expect("synth"),
+        };
         let want_dur = read(&golden.join(format!("s{i}.dur.i32")), i32::from_le_bytes);
         let got_dur: Vec<i32> = out.durations.iter().map(|&d| d as i32).collect();
         assert_eq!(got_dur, want_dur, "sentence {i}: durations differ");
