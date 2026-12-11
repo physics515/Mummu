@@ -46,8 +46,9 @@ pub enum Output {
     /// utterance is not averaged away by long ones. A clip with text and a
     /// Whisper checkpoint ([`crate::eval::asr`]) is judged by
     /// intelligibility: its word error rate may rise at most
-    /// [`AUDIO_MAX_WER_RISE`] over the full-precision clip's. Otherwise by
-    /// log-spectral distance.
+    /// [`AUDIO_MAX_WER_RISE`] over the full-precision clip's, and (as a
+    /// fidelity guard) its log-spectral distance stay within
+    /// [`AUDIO_MAX_LSD_DB`]. Otherwise by log-spectral distance alone.
     Clips { clips: Vec<Vec<f32>>, texts: Vec<String>, rate: u32 },
     /// Next-token logits, `vocab` per row: judged by top-1 agreement.
     Logits { rows: Vec<f32>, vocab: usize },
@@ -134,10 +135,17 @@ fn audio_distance(items: &[(&Vec<f32>, &Vec<f32>, Option<&str>)], rate: u32) -> 
         });
         let d = match by_wer {
             Some((got, base)) => {
+                let w = (got - base).max(0.0) / AUDIO_MAX_WER_RISE;
+                // Fidelity guard: six sentences through Whisper tiny miss
+                // artefacts that cost words elsewhere (LSTM pruning + low
+                // rank passed here at WER +0 yet failed Kokoro parity at
+                // ~2.5-3 dB), so an intelligible clip must also stay within
+                // the LSD bar. Only computed when WER passes.
+                let l = if w <= 1.0 { log_spectral_distance(a, b, rate) } else { f64::NAN };
                 if trace {
-                    notes.push(format!("WER {got:.2}/{base:.2}"));
+                    notes.push(format!("WER {got:.2}/{base:.2} LSD {l:.2} dB"));
                 }
-                (got - base).max(0.0) / AUDIO_MAX_WER_RISE
+                if l.is_nan() { w } else { w.max(l / AUDIO_MAX_LSD_DB) }
             }
             None => {
                 let l = log_spectral_distance(a, b, rate);

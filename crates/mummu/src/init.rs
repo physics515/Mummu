@@ -139,3 +139,23 @@ fn slow_pool() -> rayon::ThreadPool {
         .build()
         .expect("thread pool")
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn nothing_to_tune_is_done_at_once() {
+        let h = super::init(None, Vec::new());
+        assert!(h.is_done());
+        h.wait();
+    }
+
+    #[test]
+    fn deferred_until_the_background_tune_lands() {
+        let id = "init-test-weights";
+        assert!(!crate::auto::tune_ready(id));
+        crate::auto::background_queue(id);
+        assert!(!crate::auto::tune_ready(id));
+        crate::auto::background_finish(id);
+        assert!(crate::auto::tune_ready(id));
+    }
+}

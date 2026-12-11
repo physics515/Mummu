@@ -88,7 +88,7 @@ fn main() {
         } else {
             m.set_knob(bd, l);
             let (c, t) = clips(&m);
-            (format!("branch_drop_{l}"), c, t)
+            (if l == 0 { "default".to_string() } else { format!("branch_drop_{l}") }, c, t)
         };
         for f in std::iter::once(None).chain(PostFilter::ALL.map(Some)) {
             let mut c = raw.clone();
