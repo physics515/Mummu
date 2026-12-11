@@ -25,13 +25,13 @@ use rayon::prelude::*;
 
 /// Inputs are padded to a multiple of this many channels (one AVX2-width
 /// vector; two `sdot` vectors, four `smmla` steps).
-const LANE: usize = 32;
+pub const LANE: usize = 32;
 /// Output tile: `TILE` time steps × `TILE` output channels.
 const TILE: usize = 4;
 /// Output channels are padded to a multiple of this (the `smmla` tile width).
 const OPAD: usize = 8;
 /// Time steps per parallel work item.
-const CHUNK: usize = 64;
+pub const CHUNK: usize = 64;
 
 /// A stride-1 `conv1d` with int8 weights. See the module docs.
 pub struct QConv1d {
@@ -51,6 +51,37 @@ pub struct QConv1d {
     /// Per-input-channel multiplier applied before quantising (SmoothQuant);
     /// empty = none.
     in_mul: Vec<f32>,
+    /// `[co_padded][ci]`: dequantised weights summed over taps (in the
+    /// quantised input's space), for the constant a dropped input group
+    /// contributes ([`Plan::in_fill`]).
+    wsum: Vec<f32>,
+    /// `[cip]`: L2 norm of each input channel's dequantised weights (in the
+    /// quantised input's space; 0 for padding).
+    col_norm: Vec<f32>,
+}
+
+/// Per-call sparsity for [`QConv1d::conv_plan`], indexed by output chunk
+/// ([`CHUNK`] steps, the kernel's unit of parallel work). This is the one
+/// place every conv-side expert / gating decision lands: frame gating skips
+/// whole chunks, channel experts skip output groups, magnitude thresholding
+/// and routed input experts skip input lane groups.
+#[derive(Default, Clone, Copy)]
+pub struct Plan<'a> {
+    /// Per chunk: compute it? A skipped chunk is left untouched (so with
+    /// `accumulate` it keeps the residual unchanged: identity).
+    pub run: Option<&'a [bool]>,
+    /// Per chunk: bit `g` set = input channels `g·LANE..(g+1)·LANE` take part.
+    pub in_groups: Option<&'a [u64]>,
+    /// Value (input space, before smoothing) a dropped input channel is taken
+    /// to hold over the chunk; None = 0 (pure magnitude pruning).
+    pub in_fill: Option<&'a [f32]>,
+    /// Per chunk: bit `g` set = output channels `g·out_group..` are computed.
+    pub out_groups: Option<&'a [u64]>,
+    /// Channels per output group (multiple of 8).
+    pub out_group: usize,
+    /// Value written to an output channel that is not computed (without
+    /// `accumulate`); None = 0.
+    pub out_fill: Option<&'a [f32]>,
 }
 
 fn quant_row(src: impl Iterator<Item = f32> + Clone, dst: &mut [i8]) -> f32 {
@@ -103,6 +134,23 @@ impl QConv1d {
         }
         let mut bias = bias.map_or_else(|| vec![0.0; co], <[f32]>::to_vec);
         bias.resize(cop, 0.0);
+        let mut col_norm = vec![0.0f32; cip];
+        for o in 0..co {
+            for c in 0..ci {
+                for j in 0..k {
+                    let v = w_scale[o] * f32::from(wq[(j * cop + o) * cip + c]);
+                    col_norm[c] += v * v;
+                }
+            }
+        }
+        col_norm.iter_mut().for_each(|v| *v = v.sqrt());
+        let mut wsum = vec![0.0f32; cop * ci];
+        for o in 0..co {
+            for c in 0..ci {
+                let s: i32 = (0..k).map(|j| i32::from(wq[(j * cop + o) * cip + c])).sum();
+                wsum[o * ci + c] = w_scale[o] * s as f32;
+            }
+        }
         #[cfg(target_arch = "aarch64")]
         let wp = {
             let blocks = cip / 8;
@@ -131,6 +179,8 @@ impl QConv1d {
             w_scale,
             bias,
             in_mul: Vec::new(),
+            wsum,
+            col_norm,
         }
     }
 
@@ -230,6 +280,15 @@ impl QConv1d {
     where
         F: Fn(usize, &mut [f32]) + Sync,
     {
+        self.quantise_tm_active(t, None, fill)
+    }
+
+    /// [`Self::quantise_tm`] that only fills input steps whose [`CHUNK`]-step
+    /// chunk is marked in `active` (others stay zero: nothing reads them).
+    pub fn quantise_tm_active<F>(&self, t: usize, active: Option<&[bool]>, fill: F) -> (Vec<i8>, Vec<f32>)
+    where
+        F: Fn(usize, &mut [f32]) + Sync,
+    {
         let (ci, cip, pad) = (self.ci, self.cip, self.pad);
         let rows = t + 2 * pad;
         // Row r holds input step r - pad (zeros outside).
@@ -243,6 +302,9 @@ impl QConv1d {
                 for (i, (qr, sr)) in q.chunks_mut(cip).zip(s.iter_mut()).enumerate() {
                     let r = b * CHUNK + i;
                     if r < pad || r >= pad + t {
+                        continue;
+                    }
+                    if active.is_some_and(|a| !a[(r - pad) / CHUNK]) {
                         continue;
                     }
                     fill(r - pad, &mut buf);
@@ -280,26 +342,112 @@ impl QConv1d {
         out: &mut [f32],
         accumulate: bool,
     ) -> Moments {
+        self.conv_plan(xq, xs, t, out, accumulate, &Plan::default())
+    }
+
+    /// Output chunks of an input of `t` steps.
+    #[must_use]
+    pub const fn chunks(&self, t: usize) -> usize {
+        self.out_len(t).div_ceil(CHUNK)
+    }
+
+    /// Input lane groups ([`LANE`] channels each).
+    #[must_use]
+    pub const fn in_groups(&self) -> usize {
+        self.cip / LANE
+    }
+
+    /// Input steps a chunk's outputs read beyond its own steps, each side.
+    #[must_use]
+    pub const fn halo(&self) -> usize {
+        self.pad
+    }
+
+    /// Per output chunk and input lane group, the mean over the chunk's own
+    /// input steps of `|x_c| · ‖W[:, c, :]‖` (Wanda-style: what the channel
+    /// can contribute; smoothing cancels out), `[chunk][group]`: the
+    /// magnitude signal for input-group skipping.
+    #[must_use]
+    pub fn group_magnitude(&self, xq: &[i8], xs: &[f32], t: usize) -> Vec<f32> {
+        let (cip, pad, g) = (self.cip, self.pad, self.in_groups());
+        let n = self.chunks(t);
+        let wn = &self.col_norm;
+        (0..n)
+            .into_par_iter()
+            .flat_map_iter(|b| {
+                let (s0, s1) = (b * CHUNK, ((b + 1) * CHUNK).min(t));
+                let mut acc = vec![0.0f32; g];
+                for st in s0..s1 {
+                    let r = st + pad;
+                    let row = &xq[r * cip..(r + 1) * cip];
+                    for (gi, a) in acc.iter_mut().enumerate() {
+                        let mut sum = 0.0f32;
+                        for c in gi * LANE..(gi + 1) * LANE {
+                            sum += f32::from(row[c]).abs() * wn[c];
+                        }
+                        *a += sum * xs[r];
+                    }
+                }
+                let d = ((s1.max(s0 + 1) - s0) * LANE) as f32;
+                acc.into_iter().map(move |a| a / d)
+            })
+            .collect()
+    }
+
+    /// [`Self::conv_into`] under a sparsity [`Plan`]. The returned moments
+    /// cover the chunks that hold real values (computed chunks, and with
+    /// `accumulate` the skipped ones too).
+    pub fn conv_plan(
+        &self,
+        xq: &[i8],
+        xs: &[f32],
+        t: usize,
+        out: &mut [f32],
+        accumulate: bool,
+        plan: &Plan<'_>,
+    ) -> Moments {
         let cip = self.cip;
         assert_eq!(xq.len(), (t + 2 * self.pad) * cip, "quantised shape");
         let n = self.out_len(t);
         let cop = self.co_padded();
         assert_eq!(out.len(), n * cop, "output shape");
+        assert!(plan.out_groups.is_none() || plan.out_group % OPAD == 0, "out_group");
         let kernel = pick_kernel();
+        let all_in = if self.in_groups() >= 64 { u64::MAX } else { (1u64 << self.in_groups()) - 1 };
         let parts: Vec<Moments> = out
             .par_chunks_mut(cop * CHUNK)
             .enumerate()
-            .map(|(b, dst)| {
+            .filter_map(|(b, dst)| {
                 let t0 = b * CHUNK;
                 let steps = dst.len() / cop;
+                if plan.run.is_some_and(|r| !r[b]) {
+                    return accumulate.then(|| Moments::of(dst, cop, self.co, steps));
+                }
+                let omask = plan.out_groups.map(|m| m[b]);
+                let o_on = |o: usize| omask.is_none_or(|m| m >> (o / plan.out_group) & 1 == 1);
+                let imask = plan.in_groups.map_or(all_in, |m| m[b] & all_in);
+                // Runs of active input lanes, as byte ranges.
+                let mut runs: Vec<(usize, usize)> = Vec::new();
+                for gi in 0..self.in_groups() {
+                    if imask >> gi & 1 == 1 {
+                        match runs.last_mut() {
+                            Some(r) if r.1 == gi * LANE => r.1 += LANE,
+                            _ => runs.push((gi * LANE, (gi + 1) * LANE)),
+                        }
+                    }
+                }
+                let dense = runs.len() == 1 && runs[0] == (0, cip);
                 let mut acc = vec![0.0f32; dst.len()];
                 match kernel {
                     #[cfg(target_arch = "aarch64")]
-                    Kernel::Mmla => {
+                    Kernel::Mmla if dense => {
                         let mut ts = 0;
                         while ts < steps {
                             let tn = 8.min(steps - ts);
                             for o in (0..cop).step_by(8) {
+                                if !o_on(o) {
+                                    continue;
+                                }
                                 // SAFETY: dispatched only with FEAT_I8MM; the
                                 // indices stay inside `xq`, `xs`, `wp`, `acc`.
                                 unsafe {
@@ -309,27 +457,71 @@ impl QConv1d {
                             ts += tn;
                         }
                     }
-                    Kernel::Dot4(dot) => self.chunk_dot4(dot, xq, xs, t0, steps, &mut acc),
+                    #[cfg(target_arch = "aarch64")]
+                    Kernel::Mmla => {
+                        // SAFETY: FEAT_I8MM implies FEAT_DotProd.
+                        let dot: Dot4 = |w, x| unsafe { neon::dot4(w, x) };
+                        self.chunk_dot4(dot, xq, xs, t0, steps, &mut acc, &runs, &o_on);
+                    }
+                    Kernel::Dot4(dot) => self.chunk_dot4(dot, xq, xs, t0, steps, &mut acc, &runs, &o_on),
                 }
-                for (row, a) in dst.chunks_mut(cop).zip(acc.chunks(cop)) {
-                    let it = row
-                        .iter_mut()
-                        .zip(a)
-                        .zip(&self.w_scale)
-                        .zip(&self.bias);
-                    if accumulate {
-                        it.for_each(|(((v, a), s), b)| *v += b + s * a);
-                    } else {
-                        it.for_each(|(((v, a), s), b)| *v = b + s * a);
+                // Dropped input lanes: the constant they are taken to hold.
+                let mut corr = vec![0.0f32; cop];
+                if let (Some(fill), false) = (plan.in_fill, dense) {
+                    for c in 0..self.ci {
+                        if imask >> (c / LANE) & 1 == 1 {
+                            continue;
+                        }
+                        let v = fill[c] * self.in_mul.get(c).copied().unwrap_or(1.0);
+                        if v != 0.0 {
+                            for (o, cr) in corr.iter_mut().enumerate().take(self.co) {
+                                *cr += v * self.wsum[o * self.ci + c];
+                            }
+                        }
                     }
                 }
-                Moments::of(dst, cop, self.co, steps)
+                if omask.is_none() {
+                    for (row, a) in dst.chunks_mut(cop).zip(acc.chunks(cop)) {
+                        let it = row.iter_mut().zip(a).zip(&self.w_scale).zip(&self.bias).zip(&corr);
+                        if accumulate {
+                            it.for_each(|((((v, a), s), b), c)| *v += b + s * a + c);
+                        } else {
+                            it.for_each(|((((v, a), s), b), c)| *v = b + s * a + c);
+                        }
+                    }
+                    return Some(Moments::of(dst, cop, self.co, steps));
+                }
+                for (row, a) in dst.chunks_mut(cop).zip(acc.chunks(cop)) {
+                    for o in 0..cop {
+                        let y = self.bias[o] + self.w_scale[o] * a[o] + corr[o];
+                        if !o_on(o) {
+                            if !accumulate {
+                                row[o] = plan.out_fill.map_or(0.0, |f| f.get(o).copied().unwrap_or(0.0));
+                            }
+                        } else if accumulate {
+                            row[o] += y;
+                        } else {
+                            row[o] = y;
+                        }
+                    }
+                }
+                Some(Moments::of(dst, cop, self.co, steps))
             })
             .collect();
         Moments::merge(parts, self.co)
     }
 
-    fn chunk_dot4(&self, dot: Dot4, xq: &[i8], xs: &[f32], t0: usize, steps: usize, out: &mut [f32]) {
+    fn chunk_dot4(
+        &self,
+        dot: Dot4,
+        xq: &[i8],
+        xs: &[f32],
+        t0: usize,
+        steps: usize,
+        out: &mut [f32],
+        runs: &[(usize, usize)],
+        o_on: &dyn Fn(usize) -> bool,
+    ) {
         let (cip, cop) = (self.cip, self.co_padded());
         let mut ts = 0;
         while ts < steps {
@@ -347,9 +539,21 @@ impl QConv1d {
                 }
                 let wk = &self.w[j * cop * cip..(j + 1) * cop * cip];
                 for o in (0..cop).step_by(TILE) {
-                    let wr: [&[i8]; TILE] =
-                        std::array::from_fn(|v| &wk[(o + v) * cip..(o + v + 1) * cip]);
-                    let d = dot(&wr, &xr);
+                    if !o_on(o) {
+                        continue;
+                    }
+                    let mut d = [[0i32; TILE]; TILE];
+                    for &(a, b) in runs {
+                        let wr: [&[i8]; TILE] =
+                            std::array::from_fn(|v| &wk[(o + v) * cip + a..(o + v) * cip + b]);
+                        let xr: [&[i8]; TILE] = std::array::from_fn(|u| &xr[u][a..b]);
+                        let p = dot(&wr, &xr);
+                        for u in 0..TILE {
+                            for v in 0..TILE {
+                                d[u][v] += p[u][v];
+                            }
+                        }
+                    }
                     for u in 0..tn {
                         let row = &mut out[(ts + u) * cop + o..(ts + u) * cop + o + TILE];
                         for v in 0..TILE {

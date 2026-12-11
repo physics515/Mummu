@@ -7,6 +7,8 @@
 
 mod attention;
 mod conv;
+pub mod conv_moe;
+pub mod lstm;
 mod linear;
 mod mlp;
 mod moe;
