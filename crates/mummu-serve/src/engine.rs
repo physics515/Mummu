@@ -694,7 +694,7 @@ fn load_any(
                     // sample quality and measured speed (exact unless both pass).
                     if let AnyLm::Qwen35(m) = &lm
                         && let Some(pool) = m.ffn_pool.clone()
-                        && m.ffn_skip_tau <= 0.0
+                        && pool.keep_fraction() >= 1.0
                         && let Ok(enc) = tokenizer.encode(mummu::auto::LM_SAMPLE_TEXT, false)
                         && let Err(e) = mummu::auto::tune_ffn_router(
                             m,
@@ -2098,13 +2098,23 @@ fn build_partitioned_qwen35(
             .join(", ")
     );
     arm_placement_controller(&devices, main_idx);
+    // A chosen skip threshold is a lossy keep-fraction of the same pool:
+    // its measured kept share (or `1 - tau` when unmeasured).
     let tau = ffn_skip_tau(&part, &pack.manifest.source_file);
+    if tau > 0.0 {
+        let kept = part
+            .skip_table
+            .iter()
+            .find(|p| (p.tau - tau).abs() < 1e-9)
+            .map_or(1.0 - tau, |p| p.kept_fraction);
+        pool.set_keep_fraction(kept.clamp(0.0, 1.0));
+    }
     // A dense model's placement is static — every cluster runs each token in
     // exact mode, so there is nothing to re-tier at runtime (the calibrated
     // hotness already steered the plan). Leave no TierRuntime; the pool is
     // owned by the model.
     clear_tiers();
-    Ok(model.with_ffn_pool(pool).with_ffn_skip(tau))
+    Ok(model.with_ffn_pool(pool))
 }
 
 /// The FFN-cluster plan for a partitioned pack: `plan_tiers` over the

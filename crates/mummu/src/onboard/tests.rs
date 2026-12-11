@@ -296,3 +296,56 @@ fn static_step_logits_equal_the_dynamic_forward() {
     eprintln!("static vs dynamic: worst |Δlogit| {worst:e}");
     assert!(worst < 1e-4, "static logits drift {worst}");
 }
+
+/// Real-weight parity: `old` and `new` are forwards `(ids, past) -> logits`
+/// over their own caches. Prefill `prompt`, then `steps` greedy decode steps
+/// fed from `old`'s argmax. Asserts cosine ≥ 0.999 per step and identical
+/// greedy tokens; prints max |Δ| and whether every step was bit-identical.
+pub(crate) fn real_parity(
+    name: &str,
+    prompt: &[u32],
+    steps: usize,
+    mut old: impl FnMut(&[u32], usize) -> Tensor<2>,
+    mut new: impl FnMut(&[u32], usize) -> Tensor<2>,
+) {
+    let argmax = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i as u32).unwrap();
+    let (mut ids, mut past) = (prompt.to_vec(), 0usize);
+    let (mut worst_cos, mut worst_abs, mut exact) = (1.0f64, 0.0f32, true);
+    let mut toks = (Vec::new(), Vec::new());
+    for step in 0..=steps {
+        let t = std::time::Instant::now();
+        let a = host(old(&ids, past));
+        let ta = t.elapsed();
+        let t = std::time::Instant::now();
+        let b = host(new(&ids, past));
+        let tb = t.elapsed();
+        let c = cosine(&a, &b);
+        let d = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        exact &= a == b;
+        worst_cos = worst_cos.min(c);
+        worst_abs = worst_abs.max(d);
+        let (ga, gb) = (argmax(&a), argmax(&b));
+        toks.0.push(ga);
+        toks.1.push(gb);
+        eprintln!("{name} step {step}: cos {c:.7} max|Δ| {d:.2e} old {ta:.2?} new {tb:.2?} tok {ga}/{gb}");
+        past += ids.len();
+        ids = vec![ga];
+    }
+    eprintln!("{name}: worst cos {worst_cos:.7}, max|Δ| {worst_abs:.2e}, bit-identical {exact}, greedy {:?}", toks.0);
+    assert!(worst_cos >= 0.999, "{name}: cosine {worst_cos}");
+    assert_eq!(toks.0, toks.1, "{name}: greedy differs");
+}
+
+/// qwen2.5 Q4 (`MUMMU_GGUF_PATH`): the hand-written forward vs the graph.
+#[test]
+#[ignore = "needs MUMMU_GGUF_PATH (qwen2 GGUF)"]
+fn real_qwen2_graph_parity() {
+    let path = std::path::PathBuf::from(std::env::var_os("MUMMU_GGUF_PATH").expect("MUMMU_GGUF_PATH"));
+    let device = crate::backend::cpu_device();
+    let mut m = crate::models::qwen2::load_from_gguf(&path, &device).unwrap();
+    m.quantize_linears(crate::quant::QuantPolicy::Q4);
+    let r = reference!(&m);
+    let (mut ca, mut cb) = (r.new_cache(), m.new_cache());
+    let prompt: Vec<u32> = vec![151644, 872, 198, 3838, 374, 279, 6722, 315, 9625, 30, 151645, 198, 151644, 77091, 198];
+    real_parity("qwen2.5-1.5b q4", &prompt, 8, |i, p| r.forward(i, p, &mut ca, &device), |i, p| m.forward(i, p, &mut cb, &device));
+}

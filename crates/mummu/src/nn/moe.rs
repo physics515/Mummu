@@ -873,7 +873,7 @@ pub struct ExpertPool {
     /// runs them as ONE matmul per projection — bit-exact with the dense
     /// FFN (same weights, same summation order), no routing. `None` for
     /// pools of separately stored experts.
-    whole: Vec<std::sync::RwLock<Option<ExpertWeights>>>,
+    whole: Vec<std::sync::RwLock<Option<(ExpertWeights, Option<super::hadamard::LayerHadamard>)>>>,
     /// The router's keep-fraction (f32 bits): per row, the remote units
     /// whose gate energy covers this share of the row's total run, the rest
     /// are skipped. `1.0` = every unit runs (the exact path).
@@ -957,9 +957,26 @@ impl ExpertPool {
     /// Give `layer` its whole `SwiGLU` weights (its units being views into
     /// them): keep-all then runs one fused matmul per projection.
     pub fn set_whole(&self, layer: usize, weights: ExpertWeights) {
+        self.set_whole_folded(layer, weights, None);
+    }
+
+    /// [`Self::set_whole`] for weights stored partly in a folded Hadamard
+    /// basis: the fused run transforms each folded projection's input, as
+    /// [`super::SwiGluMlp::forward_parts`] does.
+    pub fn set_whole_folded(&self, layer: usize, weights: ExpertWeights, had: Option<super::hadamard::LayerHadamard>) {
         *self.whole[layer]
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(weights);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((weights, had));
+    }
+
+    /// `layer`'s fold argument, when its whole weights are folded.
+    #[must_use]
+    pub fn whole_folds(&self, layer: usize) -> Option<super::hadamard::LayerHadamard> {
+        self.whole[layer]
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|(_, h)| h.clone())
     }
 
     /// `layer`'s whole weights, when its units are views into them.
@@ -968,7 +985,8 @@ impl ExpertPool {
         self.whole[layer]
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .as_ref()
+            .map(|(w, _)| w.clone())
     }
 
     /// Does `layer` run fused at keep-all?
@@ -1459,12 +1477,25 @@ impl ExpertPool {
         let keep = self.keep_fraction();
         if skip.is_none() && keep >= 1.0 {
             // Keep-all over a converted dense FFN: the whole layer, fused.
-            if let Some(w) = self.whole[layer]
+            if let Some((w, had)) = self.whole[layer]
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .as_ref()
             {
-                return Some(w.swiglu(xt));
+                return Some(match had {
+                    None => w.swiglu(xt),
+                    Some(h) => {
+                        use super::hadamard::Fold;
+                        use super::linear::project;
+                        let f = h.folds;
+                        let xr = (f.has(Fold::Gate) || f.has(Fold::Up)).then(|| h.consts.forward(xt.clone()));
+                        let pick = |on: bool| if on { xr.clone().expect("rotated input") } else { xt.clone() };
+                        let g = activation::silu(project(pick(f.has(Fold::Gate)), w.gate.val()));
+                        let act = g.mul(project(pick(f.has(Fold::Up)), w.up.val()));
+                        let act = if f.has(Fold::Down) { h.consts.forward(act) } else { act };
+                        project(act, w.down.val())
+                    }
+                });
             }
             return self.run_dense_exact(layer, &execs, &xt);
         }

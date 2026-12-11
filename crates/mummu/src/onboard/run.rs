@@ -93,6 +93,9 @@ pub(super) enum Exec<'a> {
         past: usize,
         cache: &'a mut GraphCache,
         pos: Positions,
+        /// Rows already in hidden (primal) space, standing in for the
+        /// embedding of `ids` (image patches spliced into a prompt).
+        embeds: Option<Tensor<3>>,
     },
     Static {
         tokens: &'a Tensor<2, Int>,
@@ -135,6 +138,18 @@ impl Graph {
         device: &Device,
         until: &Until,
     ) -> Result<Tensor<2>, Tensor<3>> {
+        self.run_from(ids, None, past, cache, device, until)
+    }
+
+    fn run_from(
+        &self,
+        ids: &[u32],
+        embeds: Option<Tensor<3>>,
+        past: usize,
+        cache: &mut GraphCache,
+        device: &Device,
+        until: &Until,
+    ) -> Result<Tensor<2>, Tensor<3>> {
         let t = ids.len();
         assert!(t >= 1, "onboard graph: need at least one token");
         assert_eq!(cache.states.len(), self.state.len(), "onboard graph: cache from another graph");
@@ -147,6 +162,7 @@ impl Graph {
                 // A single-token step attends to every cached key: no mask.
                 mask: (t > 1).then(|| causal_mask(t, past, device)),
             },
+            embeds,
         };
         self.walk(&mut cx, device, until)
     }
@@ -154,25 +170,36 @@ impl Graph {
     /// One walk over the nodes, dynamic or static (see [`Exec`]).
     pub(super) fn walk(&self, cx: &mut Exec<'_>, device: &Device, until: &Until) -> Result<Tensor<2>, Tensor<3>> {
         let mut slots: Vec<Option<Tensor<3>>> = vec![None; self.num_slots];
+        let mut spliced = false;
         let mut last = 0;
         for (ni, n) in self.nodes.iter().enumerate() {
+            let nd = n.device.as_ref().unwrap_or(device);
             let mut arg = |k: usize| -> Tensor<3> {
                 let s = n.inputs[k];
-                if n.take[k] {
+                let t = if n.take[k] {
                     slots[s].take().expect("slot written")
                 } else {
                     slots[s].clone().expect("slot written")
-                }
+                };
+                if t.device() == *nd { t } else { t.to_device(nd) }
             };
             let y = match &n.block {
+                Block::Embed(_) if matches!(cx, Exec::Dynamic { embeds: Some(_), .. }) => {
+                    let Exec::Dynamic { embeds, .. } = cx else { unreachable!() };
+                    spliced = true;
+                    embeds.take().expect("matched Some")
+                }
+                // Spliced rows are already primal: the table's restore is skipped.
+                Block::Rotate { inverse: true, .. } if spliced && ni > 0 && matches!(self.nodes[ni - 1].block, Block::Embed(_)) => arg(0),
                 Block::Embed(e) => match cx {
                     Exec::Dynamic { ids, .. } => {
                         let t = ids.len();
                         let ids32: Vec<i32> =
                             ids.iter().map(|&i| i32::try_from(i).expect("token id fits i32")).collect();
+                        let td = e.weight.val().device();
                         let input = Tensor::<1, Int>::from_data(
                             TensorData::new(ids32, [t]),
-                            (device, crate::backend::int_dtype(device)),
+                            (&td, crate::backend::int_dtype(&td)),
                         )
                         .reshape([1, t]);
                         e.forward(input)
@@ -204,17 +231,29 @@ impl Graph {
                 Block::RmsNorm(m) => m.forward(arg(0)),
                 Block::LayerNorm(m) => m.forward(arg(0)),
                 Block::Linear(l) => crate::nn::linear(l, arg(0)),
-                Block::Attn { attn, kind, shape, rope, state, .. } => match (kind, &mut *cx) {
-                    (AttnKind::Causal, Exec::Dynamic { ids, past, cache, pos }) => {
+                Block::Rotate { rot, inverse } => {
+                    let x = arg(0);
+                    let c = rot.on(&x.device());
+                    if *inverse { c.inverse(x) } else { c.forward(x) }
+                }
+                Block::Attn { attn, kind, shape, rope, state, had, .. } => match (kind, &mut *cx) {
+                    (AttnKind::Causal, Exec::Dynamic { ids, past, cache, pos, .. }) => {
                         let r = rope.expect("causal attention carries its RoPE");
                         let (cos, sin) = pos.get(r.dim, r.theta, ids.len(), *past, device).clone();
+                        let mask = pos.mask.clone();
+                        let (cos, sin, mask) = if nd == device {
+                            (cos, sin, mask)
+                        } else {
+                            (cos.to_device(nd), sin.to_device(nd), mask.map(|m| m.to_device(nd)))
+                        };
                         let NodeState::Kv(kv) = &mut cache.states[*state] else { unreachable!("checked by finalize") };
+                        let lh = had.as_ref().map(|h| h.on(nd));
                         attn.forward_folded(
                             arg(0),
                             *shape,
-                            &PositionTables { cos: &cos, sin: &sin, mask: pos.mask.as_ref() },
+                            &PositionTables { cos: &cos, sin: &sin, mask: mask.as_ref() },
                             kv,
-                            None,
+                            lh.as_ref(),
                         )
                     }
                     (AttnKind::Causal, Exec::Static { step, st, .. }) => {
@@ -222,10 +261,11 @@ impl Graph {
                     }
                     (AttnKind::Bidirectional, _) => attn.forward_bidirectional(arg(0), *shape, None),
                 },
-                Block::Delta { net, cfg, state } => match cx {
+                Block::Delta { net, cfg, state, had } => match cx {
                     Exec::Dynamic { cache, .. } => {
                         let NodeState::Delta(d) = &mut cache.states[*state] else { unreachable!("checked by finalize") };
-                        net.forward(arg(0), cfg, d, None)
+                        let lh = had.as_ref().map(|h| h.on(nd));
+                        net.forward(arg(0), cfg, d, lh.as_ref())
                     }
                     Exec::Static { st, .. } => net.forward_static(arg(0), cfg, st.delta(*state), None),
                 },
@@ -240,8 +280,21 @@ impl Graph {
                     let x = arg(0);
                     let [b, tt, h] = x.dims();
                     let xt = x.reshape([b * tt, h]);
-                    p.pool.lookahead_dense(p.layer, &xt, device);
-                    p.pool.run_dense(p.layer, xt, None).expect("a converted FFN has experts").reshape([b, tt, h])
+                    if let Some(r) = &p.remote
+                        && let Some(sched) = r.plan.as_ref().and_then(|plan| plan.layers.get(r.layer))
+                    {
+                        r.pool.apply_schedule(r.layer, sched, nd);
+                    }
+                    p.pool.lookahead_dense(p.layer, &xt, nd);
+                    let mut y = p.pool.run_dense(p.layer, xt.clone(), None).expect("a converted FFN has experts");
+                    if let Some(r) = &p.remote {
+                        r.pool.lookahead_dense(r.layer, &xt, nd);
+                        if let Some(more) = r.pool.run_dense(r.layer, xt, None) {
+                            let yd = y.device();
+                            y = y.add(more.to_device(&yd));
+                        }
+                    }
+                    y.reshape([b, tt, h])
                 }
                 Block::Moe { ffn, top_k, norm_topk_prob, pool } => {
                     // The next MoE's router, for the pool's lookahead prefetch.
@@ -267,7 +320,13 @@ impl Graph {
                     };
                     return Ok(match head {
                         Head::Linear(l) => crate::nn::linear2(l, rows),
-                        Head::Tied => rows.matmul(self.embed_weight().swap_dims(0, 1)),
+                        // Run where the table lives; move only the logits.
+                        Head::Tied => {
+                            let table = self.embed_weight();
+                            let out = rows.device();
+                            let td = table.device();
+                            rows.to_device(&td).matmul(table.swap_dims(0, 1)).to_device(&out)
+                        }
                     });
                 }
                 Block::Conv1d(_) | Block::ConvT1d(_) => {
@@ -286,6 +345,15 @@ impl Graph {
     ///
     /// # Panics
     /// Empty `ids`, or a cache from another graph.
+    /// The forward over rows already in hidden space (`x`: `[1, t, hidden]`)
+    /// instead of token ids — how image patches enter a prompt. Logits for
+    /// the last row when `need_logits`; otherwise only the caches advance.
+    pub fn forward_embeds(&self, x: Tensor<3>, past: usize, cache: &mut GraphCache, device: &Device, need_logits: bool) -> Option<Tensor<2>> {
+        let ids = vec![0u32; x.dims()[1]];
+        let until = if need_logits { Until::Logits } else { Until::Hidden };
+        self.run_from(&ids, Some(x), past, cache, device, &until).ok()
+    }
+
     pub fn hidden(&self, ids: &[u32], past: usize, cache: &mut GraphCache, device: &Device) -> Tensor<3> {
         match self.run(ids, past, cache, device, &Until::Hidden) {
             Err(h) => h,
@@ -325,7 +393,12 @@ impl Graph {
         match head {
             // burn's Linear stores [d_in, d_out] = [hidden, vocab].
             Head::Linear(l) => hidden.matmul(l.weight.val().select(1, idx)),
-            Head::Tied => hidden.matmul(self.embed_weight().select(0, idx).swap_dims(0, 1)),
+            Head::Tied => {
+                let table = self.embed_weight();
+                let (out, td) = (hidden.device(), table.device());
+                let idx = idx.to_device(&td);
+                hidden.to_device(&td).matmul(table.select(0, idx).swap_dims(0, 1)).to_device(&out)
+            }
         }
     }
 }
@@ -383,5 +456,27 @@ pub fn forward_mapped<C>(
     let mut gc = GraphCache { states: cache.drain(..).map(into).collect() };
     let out = g.forward(ids, past, &mut gc, device);
     cache.extend(gc.states.into_iter().map(back));
+    out
+}
+
+/// [`Graph::forward_embeds`] over a model's own cache type (see
+/// [`forward_mapped`]).
+#[allow(clippy::too_many_arguments)]
+pub fn forward_embeds_mapped<C>(
+    g: &Graph,
+    x: Tensor<3>,
+    past: usize,
+    cache: &mut [C],
+    device: &Device,
+    need_logits: bool,
+    into: impl Fn(C) -> NodeState,
+    back: impl Fn(NodeState) -> C,
+    hole: impl Fn() -> C,
+) -> Option<Tensor<2>> {
+    let mut gc = GraphCache { states: cache.iter_mut().map(|c| into(std::mem::replace(c, hole()))).collect() };
+    let out = g.forward_embeds(x, past, &mut gc, device, need_logits);
+    for (c, s) in cache.iter_mut().zip(gc.states) {
+        *c = back(s);
+    }
     out
 }

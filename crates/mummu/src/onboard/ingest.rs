@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use burn::nn::{Embedding, Linear, RmsNorm};
 
-use super::ir::{AttnKind, Block, Graph, Head, Modality, Origin, Rope, StateKind};
+use super::ir::{AttnKind, Block, Folds, Graph, Head, Modality, Origin, Remote, Rope, Rot, StateKind};
 use crate::models::qwen2::LoadedQwen2;
 use crate::models::minilm::LoadedMiniLm;
 use crate::models::qwen3::{LoadedQwen3, Qwen3, Qwen3Config};
@@ -33,6 +33,12 @@ struct PreNormLayer {
     attn: Mixer,
     ffn_norm: RmsNorm,
     ffn: Ffn,
+    /// This layer's folded projections.
+    had: Option<Folds>,
+    /// Where the layer's weights live (`None` = the run's device).
+    device: Option<burn::tensor::Device>,
+    /// A partitioned FFN's remote share.
+    remote: Option<Remote>,
 }
 
 /// The FFN of a pre-norm layer.
@@ -59,6 +65,12 @@ struct PreNormDecoder {
     vocab: usize,
     eos: Vec<u32>,
     max_positions: Option<usize>,
+    /// The token table holds rotated rows: inverse after the gather.
+    embed_rot: Option<Rot>,
+    /// The head reads the rotated hidden state.
+    head_rot: Option<Rot>,
+    /// Where the final norm and head live.
+    head_device: Option<burn::tensor::Device>,
 }
 
 impl PreNormDecoder {
@@ -67,6 +79,9 @@ impl PreNormDecoder {
         let mut g = Graph::new(modality, self.hidden, self.vocab, self.eos);
         g.max_positions = self.max_positions;
         g.push(Block::Embed(self.embed), &[], X, Origin::Exact);
+        if let Some(rot) = self.embed_rot {
+            g.push(Block::Rotate { rot, inverse: true }, &[X], X, Origin::Exact);
+        }
         let rope = Rope { dim: if self.rope_dim == 0 { self.shape.head_dim } else { self.rope_dim }, theta: self.theta };
         let mlps: Vec<SwiGluMlp> = self
             .layers
@@ -76,8 +91,18 @@ impl PreNormDecoder {
                 Ffn::Moe { .. } => None,
             })
             .collect();
-        let mut parts = super::moe::convert(&mlps).into_iter();
+        let folds: Vec<Option<crate::nn::hadamard::LayerHadamard>> = self
+            .layers
+            .iter()
+            .filter(|l| matches!(l.ffn, Ffn::Dense(_)))
+            .map(|l| {
+                let Ffn::Dense(m) = &l.ffn else { unreachable!() };
+                l.had.as_ref().map(|h| h.on(&m.gate_proj.weight.val().device()))
+            })
+            .collect();
+        let mut parts = super::moe::convert_folded(&mlps, &folds).into_iter();
         for l in self.layers {
+            let first = g.nodes.len();
             g.push(Block::RmsNorm(l.attn_norm), &[X], H, Origin::Exact);
             let mixer = match l.attn {
                 Mixer::Attn(attn) => Block::Attn {
@@ -87,16 +112,18 @@ impl PreNormDecoder {
                     rope: Some(rope),
                     output_gate: false,
                     state: g.new_state(StateKind::Kv),
+                    had: l.had.clone(),
                 },
                 Mixer::Conv(conv, kernel) => Block::ShortConv { conv, kernel, state: g.new_state(StateKind::Conv) },
-                Mixer::Delta(net, cfg) => Block::Delta { net, cfg, state: g.new_state(StateKind::Delta) },
+                Mixer::Delta(net, cfg) => Block::Delta { net, cfg, state: g.new_state(StateKind::Delta), had: l.had.clone() },
             };
             g.push(mixer, &[H], H, Origin::Exact);
             g.push(Block::Add, &[X, H], X, Origin::Exact);
             g.push(Block::RmsNorm(l.ffn_norm), &[X], H, Origin::Exact);
             match l.ffn {
                 Ffn::Dense(_) => {
-                    let part = parts.next().expect("one part per dense FFN");
+                    let mut part = parts.next().expect("one part per dense FFN");
+                    part.remote = l.remote;
                     g.push(Block::Ffn(part), &[H], H, Origin::Partitioned { score: 1.0 });
                 }
                 Ffn::Moe { ffn, top_k, norm_topk_prob, pool } => {
@@ -104,10 +131,20 @@ impl PreNormDecoder {
                 }
             }
             g.push(Block::Add, &[X, H], X, Origin::Exact);
+            for n in &mut g.nodes[first..] {
+                n.device.clone_from(&l.device);
+            }
         }
+        let tail = g.nodes.len();
         g.push(Block::RmsNorm(self.norm), &[X], X, Origin::Exact);
+        if let Some(rot) = self.head_rot {
+            g.push(Block::Rotate { rot, inverse: false }, &[X], X, Origin::Exact);
+        }
         if let Some(head) = self.head {
             g.push(Block::Head(head.map_or(Head::Tied, Head::Linear)), &[X], X, Origin::Exact);
+        }
+        for n in &mut g.nodes[tail..] {
+            n.device.clone_from(&self.head_device);
         }
         g.finalize().expect("the pre-norm decoder graph is well-formed");
         g
@@ -129,6 +166,9 @@ pub fn qwen2(m: &LoadedQwen2) -> Graph {
                 attn: Mixer::Attn(l.self_attn.clone()),
                 ffn_norm: l.post_attention_layernorm.clone(),
                 ffn: Ffn::Dense(l.mlp.clone()),
+                had: None,
+                device: None,
+                remote: None,
             })
             .collect(),
         norm: m.model.norm.clone(),
@@ -144,6 +184,9 @@ pub fn qwen2(m: &LoadedQwen2) -> Graph {
         vocab: c.vocab_size,
         eos: c.eos_token_id.to_vec(),
         max_positions: c.max_position_embeddings,
+        embed_rot: None,
+        head_rot: None,
+        head_device: None,
     }
     .into_graph()
 }
@@ -169,6 +212,9 @@ pub fn qwen3_stack(model: &Qwen3, c: &Qwen3Config, lm: bool) -> Graph {
                 attn: Mixer::Attn(l.self_attn.clone()),
                 ffn_norm: l.post_attention_layernorm.clone(),
                 ffn: Ffn::Dense(l.mlp.clone()),
+                had: None,
+                device: None,
+                remote: None,
             })
             .collect(),
         norm: model.norm.clone(),
@@ -184,6 +230,9 @@ pub fn qwen3_stack(model: &Qwen3, c: &Qwen3Config, lm: bool) -> Graph {
         vocab: c.vocab_size,
         eos: c.eos_token_id.to_vec(),
         max_positions: c.max_position_embeddings,
+        embed_rot: None,
+        head_rot: None,
+        head_device: None,
     }
     .into_graph()
 }
@@ -215,6 +264,7 @@ pub fn minilm(m: &LoadedMiniLm) -> Graph {
                 rope: None,
                 output_gate: false,
                 state: usize::MAX,
+                had: None,
             },
             &[X],
             H,
@@ -252,6 +302,9 @@ pub fn lfm2(m: &crate::models::lfm2::LoadedLfm2) -> Graph {
                 },
                 ffn_norm: l.ffn_norm.clone(),
                 ffn: Ffn::Dense(l.feed_forward.clone()),
+                had: None,
+                device: None,
+                remote: None,
             })
             .collect(),
         norm: m.model.embedding_norm.clone(),
@@ -267,6 +320,9 @@ pub fn lfm2(m: &crate::models::lfm2::LoadedLfm2) -> Graph {
         vocab: c.vocab_size,
         eos: c.eos_token_id.to_vec(),
         max_positions: c.max_position_embeddings,
+        embed_rot: None,
+        head_rot: None,
+        head_device: None,
     }
     .into_graph()
 }
@@ -277,13 +333,18 @@ pub fn lfm2(m: &crate::models::lfm2::LoadedLfm2) -> Graph {
 #[must_use]
 pub fn qwen35(m: &crate::models::qwen35::LoadedQwen35) -> Graph {
     let c = &m.config;
+    let rot = c.hadamard.as_ref().map(|h| {
+        let h = Arc::clone(h);
+        Rot(Arc::new(move |d: &burn::tensor::Device| h.runtime.on(d)))
+    });
     PreNormDecoder {
         embed: m.model.embed_tokens.clone(),
         layers: m
             .model
             .layers
             .iter()
-            .map(|l| PreNormLayer {
+            .enumerate()
+            .map(|(li, l)| PreNormLayer {
                 attn_norm: l.input_norm.clone(),
                 attn: match (&l.self_attn, &l.linear_attn) {
                     (Some(a), None) => Mixer::Attn(a.clone()),
@@ -292,6 +353,9 @@ pub fn qwen35(m: &crate::models::qwen35::LoadedQwen35) -> Graph {
                 },
                 ffn_norm: l.post_attn_norm.clone(),
                 ffn: Ffn::Dense(l.mlp.clone()),
+                had: rot.as_ref().map(|r| Folds { rot: r.clone(), folds: c.hadamard.as_ref().expect("rot").layers[li] }),
+                device: Some(l.input_norm.gamma.val().device()),
+                remote: m.ffn_pool.as_ref().map(|p| Remote { pool: Arc::clone(p), layer: li, plan: m.ffn_plan.clone() }),
             })
             .collect(),
         norm: m.model.norm.clone(),
@@ -303,6 +367,9 @@ pub fn qwen35(m: &crate::models::qwen35::LoadedQwen35) -> Graph {
         vocab: c.vocab_size,
         eos: c.eos_token_id.to_vec(),
         max_positions: None,
+        embed_rot: rot.clone().filter(|_| c.hadamard.as_ref().is_some_and(|h| h.embed_inverse)),
+        head_rot: rot.clone().filter(|_| c.hadamard.as_ref().is_some_and(|h| h.head)),
+        head_device: Some(m.model.norm.gamma.val().device()),
     }
     .into_graph()
 }
@@ -330,6 +397,9 @@ pub fn olmoe(m: &crate::models::olmoe::LoadedOlmoe) -> Graph {
                     norm_topk_prob: c.norm_topk_prob,
                     pool: m.pool.as_ref().map(|p| (Arc::clone(p), li)),
                 },
+                had: None,
+                device: None,
+                remote: None,
             })
             .collect(),
         norm: m.model.norm.clone(),
@@ -345,6 +415,9 @@ pub fn olmoe(m: &crate::models::olmoe::LoadedOlmoe) -> Graph {
         vocab: c.vocab_size,
         eos: c.eos_token_id.to_vec(),
         max_positions: None,
+        embed_rot: None,
+        head_rot: None,
+        head_device: None,
     }
     .into_graph()
 }

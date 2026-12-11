@@ -74,4 +74,4 @@ pub fn onboard_gguf(path: &Path, device: &Device, opts: Options) -> Result<Onboa
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

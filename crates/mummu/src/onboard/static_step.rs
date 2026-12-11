@@ -153,12 +153,15 @@ impl Graph {
                 StateKind::Delta => !host_delta,
                 StateKind::Conv => false,
             })
+            && self.nodes.iter().all(|n| n.device.as_ref().is_none_or(|d| d == device))
             && self.nodes.iter().all(|n| match &n.block {
                 Block::Embed(e) => e.weight.val().device() == *device,
                 Block::Moe { .. } => false,
                 // Keep-all runs the whole layer as tensors (capturable); a
                 // lossy keep-fraction routes on the host.
-                Block::Ffn(p) => p.pool.keep_fraction() >= 1.0 && p.pool.has_whole(p.layer),
+                Block::Ffn(p) => p.pool.keep_fraction() >= 1.0 && p.pool.has_whole(p.layer) && p.remote.is_none(),
+                // Folded bases and multi-device placement: dynamic only.
+                Block::Attn { had: Some(_), .. } | Block::Delta { had: Some(_), .. } | Block::Rotate { .. } => false,
                 _ => true,
             })
     }

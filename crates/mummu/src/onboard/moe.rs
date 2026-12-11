@@ -25,6 +25,7 @@ use burn::module::Param;
 use burn::tensor::{DType, Int, Tensor, TensorData};
 
 use super::ir::{Block, Graph, PartFfn};
+use crate::nn::hadamard::LayerHadamard;
 use crate::nn::{ExpertExec, ExpertPool, ExpertWeights, SwiGluMlp};
 
 /// Bump when the clustering or its cache format changes.
@@ -111,7 +112,7 @@ fn whole_of(m: &SwiGluMlp) -> ExpertWeights {
     }
 }
 
-fn pool_of(layers: &[ExpertWeights], views: &[Vec<Vec<usize>>]) -> Arc<ExpertPool> {
+fn pool_of_folded(layers: &[ExpertWeights], views: &[Vec<Vec<usize>>], folds: &[Option<LayerHadamard>]) -> Arc<ExpertPool> {
     let slots = layers
         .iter()
         .zip(views)
@@ -119,7 +120,7 @@ fn pool_of(layers: &[ExpertWeights], views: &[Vec<Vec<usize>>]) -> Arc<ExpertPoo
         .collect();
     let pool = Arc::new(ExpertPool::new(slots));
     for (l, w) in layers.iter().enumerate() {
-        pool.set_whole(l, w.clone());
+        pool.set_whole_folded(l, w.clone(), folds[l].clone());
     }
     pool
 }
@@ -129,10 +130,19 @@ fn pool_of(layers: &[ExpertWeights], views: &[Vec<Vec<usize>>]) -> Arc<ExpertPoo
 /// returned parts go into the graph's FFN nodes.
 #[must_use]
 pub fn convert(mlps: &[SwiGluMlp]) -> Vec<PartFfn> {
+    convert_folded(mlps, &vec![None; mlps.len()])
+}
+
+/// [`convert`] for FFNs whose weights are partly stored in a folded
+/// Hadamard basis (`folds`, per FFN): keep-all applies the folds exactly.
+/// A layer with a folded `down` keeps one all-neuron view (its rotation
+/// mixes every neuron, so no subset is a valid expert).
+#[must_use]
+pub fn convert_folded(mlps: &[SwiGluMlp], folds: &[Option<LayerHadamard>]) -> Vec<PartFfn> {
     let layers: Vec<ExpertWeights> = mlps.iter().map(whole_of).collect();
     let views: Vec<Vec<Vec<usize>>> = layers.iter().map(|w| vec![(0..w.gate.val().dims()[1]).collect()]).collect();
-    let pool = pool_of(&layers, &views);
-    (0..layers.len()).map(|layer| PartFfn { pool: Arc::clone(&pool), layer }).collect()
+    let pool = pool_of_folded(&layers, &views, folds);
+    (0..layers.len()).map(|layer| PartFfn { pool: Arc::clone(&pool), layer, remote: None }).collect()
 }
 
 /// The pool of `g`'s FFNs (all FFN nodes share one).
@@ -204,10 +214,21 @@ pub fn partition(g: &mut Graph, id: &str, want: usize) {
     let layers: Vec<ExpertWeights> = (0..old.num_layers())
         .map(|l| old.whole_weights(l).expect("a converted layer keeps its whole weights"))
         .collect();
-    let views: Vec<Vec<Vec<usize>>> = layers.iter().enumerate().map(|(l, w)| clusters(id, l, w, want)).collect();
-    let pool = pool_of(&layers, &views);
+    let folds: Vec<Option<LayerHadamard>> = (0..layers.len()).map(|l| old.whole_folds(l)).collect();
+    let views: Vec<Vec<Vec<usize>>> = layers
+        .iter()
+        .enumerate()
+        .map(|(l, w)| match &folds[l] {
+            // Folded bases need the rotation inside each view: not yet.
+            Some(_) => vec![(0..w.gate.val().dims()[1]).collect()],
+            None => clusters(id, l, w, want),
+        })
+        .collect();
+    let pool = pool_of_folded(&layers, &views, &folds);
     pool.set_keep_fraction(old.keep_fraction());
     for (l, &ni) in ffns.iter().enumerate() {
-        g.nodes[ni].block = Block::Ffn(PartFfn { pool: Arc::clone(&pool), layer: l });
+        let Block::Ffn(old) = &g.nodes[ni].block else { unreachable!("ffn_nodes") };
+        let remote = old.remote.clone();
+        g.nodes[ni].block = Block::Ffn(PartFfn { pool: Arc::clone(&pool), layer: l, remote });
     }
 }

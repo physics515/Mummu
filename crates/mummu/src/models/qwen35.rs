@@ -52,8 +52,7 @@ pub use crate::nn::hadamard::{Fold, LayerFolds, LayerHadamard};
 use crate::nn::hadamard::{HadamardRuntime, HadamardSpec};
 pub use crate::nn::PositionTables;
 use crate::nn::{
-    GqaAttention, GqaAttentionConfig, HeadShape, SwiGluMlp, SwiGluMlpConfig, causal_mask,
-    rope_tables,
+    GqaAttention, GqaAttentionConfig, HeadShape, SwiGluMlp, SwiGluMlpConfig,
 };
 use crate::quant::QuantPolicy;
 
@@ -65,7 +64,8 @@ pub use crate::nn::gdn::{
 };
 #[cfg(test)]
 use crate::nn::gdn::{RecurrenceInputs, gdn_recurrence_chunked, gdn_recurrence_sequential};
-use crate::nn::{layer_trace, trace_tensor};
+#[cfg(test)]
+use crate::nn::{causal_mask, layer_trace, rope_tables, trace_tensor};
 
 /// Architecture hyperparameters, read from a GGUF header's `qwen35.*`
 /// metadata (the family currently ships as GGUF; a safetensors `config.json`
@@ -466,10 +466,6 @@ pub struct LoadedQwen35 {
     /// layer's `mlp` then holds only the *local* clusters and the pool adds
     /// the rest (exact when every cluster runs). `None` = plain dense.
     pub ffn_pool: Option<std::sync::Arc<crate::nn::ExpertPool>>,
-    /// Opt-in skipping: clusters whose gate energy is below `tau` × the
-    /// row's total energy are not computed (lossy — only from a measured
-    /// skip table). `0.0` = exact.
-    pub ffn_skip_tau: f32,
     /// P9 stage 4: the working-set schedule this model runs under, one entry
     /// per trunk layer. `None` = every cluster is permanently resident (the
     /// tier design), so there is nothing to stage.
@@ -657,7 +653,6 @@ pub fn load_from_gguf_quantized(
         config,
         tokenizer_config: None,
         ffn_pool: None,
-        ffn_skip_tau: 0.0,
         ffn_plan: None,
         graph: std::sync::OnceLock::new(),
     })
@@ -931,6 +926,7 @@ pub fn pack_actions(
 /// this is not a qwen35 fact. Kept as a path so existing callers do not move.
 pub use crate::partition::ffn_names;
 
+#[cfg(test)]
 /// Verify-mode radial lookahead on? (`MUMMU_LOOKAHEAD=verify`). One env
 /// read per process; anything but `verify` is off — there is no commit mode
 /// until verify-mode acceptance earns it.
@@ -941,6 +937,7 @@ fn lookahead_verify() -> bool {
     })
 }
 
+#[cfg(test)]
 /// Allocator trace on? (`MUMMU_POOL_TRACE=1`): every prefill span samples the
 /// accelerator's pool after each of its layers there and reports the peaks
 /// — what a request's working set really is, against what the pool keeps.
@@ -950,6 +947,7 @@ fn pool_trace() -> bool {
     *ON.get_or_init(|| std::env::var("MUMMU_POOL_TRACE").is_ok())
 }
 
+#[cfg(test)]
 /// One forward span's pool readings on its accelerator (see [`pool_trace`]).
 #[derive(Default)]
 struct PoolTrace {
@@ -958,6 +956,7 @@ struct PoolTrace {
     peak: (u64, u64),
 }
 
+#[cfg(test)]
 impl PoolTrace {
     /// Sample `device` if it is an accelerator: `(reserved, in_use)`.
     fn sample(&mut self, device: &Device) {
@@ -991,12 +990,14 @@ impl PoolTrace {
     }
 }
 
+#[cfg(test)]
 /// Residual-geometry probe on? (`MUMMU_RESIDUAL_PROBE=1`).
 fn residual_probe() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("MUMMU_RESIDUAL_PROBE").is_ok())
 }
 
+#[cfg(test)]
 /// A scratch copy of one layer's decode state for speculation: tensor
 /// clones are refcounted handles, and burn ops never mutate buffers in
 /// place, so the speculative forward can freely reassign the scratch
@@ -1234,7 +1235,6 @@ pub fn load_from_pack_layered(
         config,
         tokenizer_config: None,
         ffn_pool: None,
-        ffn_skip_tau: 0.0,
         ffn_plan: None,
         graph: std::sync::OnceLock::new(),
     })
@@ -1412,13 +1412,7 @@ impl LoadedQwen35 {
             "a Hadamard-folded checkpoint cannot run with remote FFN clusters"
         );
         self.ffn_pool = Some(pool);
-        self
-    }
-
-    /// Opt-in cluster skipping at energy threshold `tau` (see `ffn_skip_tau`).
-    #[must_use]
-    pub const fn with_ffn_skip(mut self, tau: f32) -> Self {
-        self.ffn_skip_tau = tau.max(0.0);
+        self.graph = std::sync::OnceLock::new();
         self
     }
 
@@ -1429,6 +1423,7 @@ impl LoadedQwen35 {
     #[must_use]
     pub fn with_ffn_plan(mut self, plan: std::sync::Arc<crate::workingset::Plan>) -> Self {
         self.ffn_plan = Some(plan);
+        self.graph = std::sync::OnceLock::new();
         self
     }
 }
@@ -1586,7 +1581,6 @@ fn load_from_pack_inner(
         config,
         tokenizer_config: None,
         ffn_pool: None,
-        ffn_skip_tau: 0.0,
         ffn_plan: None,
         graph: std::sync::OnceLock::new(),
     })
@@ -1618,21 +1612,7 @@ impl CausalLm for LoadedQwen35 {
         cache: &mut Self::Cache,
         device: &Device,
     ) -> Tensor<2> {
-        if let Some(g) = self.plain_graph() {
-            return crate::onboard::run::forward_mapped(g, new_ids, past, cache, device, hybrid_into, hybrid_back);
-        }
-        self.forward_impl(new_ids, past, cache, device, true)
-            .expect("forward_impl returns logits when need_logits is true")
-    }
-
-    fn forward_advance(
-        &self,
-        new_ids: &[u32],
-        past: usize,
-        cache: &mut Self::Cache,
-        device: &Device,
-    ) {
-        let _ = self.forward_impl(new_ids, past, cache, device, false);
+        crate::onboard::run::forward_mapped(self.onboarded(), new_ids, past, cache, device, hybrid_into, hybrid_back)
     }
 }
 
@@ -1652,23 +1632,43 @@ fn hybrid_back(n: crate::onboard::NodeState) -> Qwen35Kv {
 }
 
 impl LoadedQwen35 {
-    /// The onboarded graph, when this is a plain checkpoint: no Hadamard
-    /// folds, no remote FFN pool / working-set plan, every layer on one
-    /// device. Those variants still run the private forward below.
-    pub fn plain_graph(&self) -> Option<&crate::onboard::Graph> {
-        let dev = self.model.embed_tokens.weight.val().device();
-        let plain = self.config.hadamard.is_none()
-            && self.ffn_pool.is_none()
-            && self.ffn_plan.is_none()
-            && self.ffn_skip_tau <= 0.0
-            && self.model.layers.iter().all(|l| l.input_norm.gamma.val().device() == dev);
-        plain.then(|| self.graph.get_or_init(|| crate::onboard::ingest::qwen35(self)))
+    /// The model as an onboarded graph — the path every forward runs
+    /// (folded bases, remote FFN pools and split placement included).
+    pub fn onboarded(&self) -> &crate::onboard::Graph {
+        self.graph.get_or_init(|| crate::onboard::ingest::qwen35(self))
     }
 
     /// The shared body of `forward` / `forward_advance`: runs the trunk,
     /// and computes the final norm + `lm_head` only when `need_logits` —
     /// a non-final prefill chunk advances every cache without paying the
     /// head projection (~68 ms/call on the 27B's host head).
+    /// The forward over rows already in hidden space (image patches
+    /// spliced into a prompt), on the onboarded graph.
+    ///
+    /// # Panics
+    ///
+    /// On an empty span or a `cache` whose length is not the layer count.
+    pub fn forward_embeds(
+        &self,
+        x: Tensor<3>,
+        past: usize,
+        cache: &mut [Qwen35Kv],
+        device: &Device,
+        need_logits: bool,
+    ) -> Option<Tensor<2>> {
+        crate::onboard::run::forward_embeds_mapped(
+            self.onboarded(),
+            x,
+            past,
+            cache,
+            device,
+            need_logits,
+            hybrid_into,
+            hybrid_back,
+            || Qwen35Kv::Attn(None),
+        )
+    }
+
     /// Look `new_ids` up in the embedding table: `[1, t, hidden]` on
     /// `device`.
     ///
@@ -1713,6 +1713,8 @@ impl LoadedQwen35 {
         e.to_device(device)
     }
 
+    /// The hand-written forward the graph replaced — the parity reference.
+    #[cfg(test)]
     fn forward_impl(
         &self,
         new_ids: &[u32],
@@ -1722,7 +1724,7 @@ impl LoadedQwen35 {
         need_logits: bool,
     ) -> Option<Tensor<2>> {
         let x = self.embed(new_ids, device);
-        self.forward_embeds(x, past, cache, device, need_logits)
+        self.forward_embeds_reference(x, past, cache, device, need_logits)
     }
 
     /// The trunk, over embeddings that are already in hidden space.
@@ -1736,7 +1738,8 @@ impl LoadedQwen35 {
     /// On an empty span (`x` with no positions), a `cache` whose length is
     /// not the layer count, or — an internal invariant — a cache entry whose
     /// kind does not match its layer's block.
-    pub fn forward_embeds(
+    #[cfg(test)]
+    fn forward_embeds_reference(
         &self,
         x: Tensor<3>,
         past: usize,
@@ -1865,6 +1868,7 @@ impl LoadedQwen35 {
         Some(self.head_logits(x, t))
     }
 
+    #[cfg(test)]
     /// Layer `li`'s token mixer over the residual `x`: the input norm, then
     /// gated attention or Gated `DeltaNet` (advancing `kv`), with the block
     /// output traced under `MUMMU_LAYER_TRACE`.
@@ -1899,6 +1903,7 @@ impl LoadedQwen35 {
         h
     }
 
+    #[cfg(test)]
     /// ENQUEUE-FIRST: hand the remote FFN to the accelerators before the
     /// local slab runs, so they work while the host does. The profile that
     /// motivated this: the local mlp (0.67 s/token) ran serially in FRONT of
@@ -1915,7 +1920,7 @@ impl LoadedQwen35 {
         let pool = self
             .ffn_pool
             .as_ref()
-            .filter(|p| self.ffn_skip_tau <= 0.0 && !p.routed())?;
+            .filter(|p| !p.routed())?;
         if let Some(plan) = &self.ffn_plan
             && let Some(sched) = plan.layers.get(li)
         {
@@ -1936,6 +1941,7 @@ impl LoadedQwen35 {
         Some(move || pending.resolve())
     }
 
+    #[cfg(test)]
     /// RADIAL LOOKAHEAD (`MUMMU_LOOKAHEAD=verify`): while the dGPU drains
     /// layer `li`'s remote FFN, run layer `li+1`'s trunk on the known prefix
     /// `a = x + local_ffn` now, on SCRATCH state (tensor clones are
@@ -1975,6 +1981,7 @@ impl LoadedQwen35 {
         nxt.post_attn_norm.forward(spec_x)
     }
 
+    #[cfg(test)]
     /// The working-set / skip path for the remote FFN clusters: issue THIS
     /// layer's staging decisions before its FFN runs (so the transfers for
     /// the next layer overlap this layer's compute instead of stalling in
@@ -2000,7 +2007,7 @@ impl LoadedQwen35 {
         let [b, tt, hd] = ffn.dims();
         // The shared router (`ExpertPool::set_keep_fraction`, tuned by
         // `crate::auto`) or a measured tau: either needs the local energy.
-        let routed = self.ffn_skip_tau > 0.0 || pool.routed();
+        let routed = pool.routed();
         let local_energy: Vec<f32> = if routed {
             gate.powf_scalar(2.0)
                 .sum_dim(2)
@@ -2011,7 +2018,7 @@ impl LoadedQwen35 {
         } else {
             Vec::new()
         };
-        let skip = routed.then_some((self.ffn_skip_tau, local_energy.as_slice()));
+        let skip = routed.then_some((0.0, local_energy.as_slice()));
         let remote = {
             let _s = crate::prof::scope("ffn.remote");
             let xt = h2.reshape([b * tt, hd]);
@@ -2026,6 +2033,7 @@ impl LoadedQwen35 {
         }
     }
 
+    #[cfg(test)]
     /// The final norm and head over the last of `t` positions of `x` (the
     /// norm and head may live elsewhere than the last layer): logits
     /// `[1, vocab]`.
@@ -2544,6 +2552,7 @@ impl crate::capture::StaticDecode for LoadedQwen35 {
     }
 }
 
+#[cfg(test)]
 /// The lookahead-verify tally (`MUMMU_LOOKAHEAD=verify`): how many layers'
 /// speculative post-attention states were scored, the worst relative
 /// error, and how many landed under each acceptance threshold.
@@ -2556,6 +2565,7 @@ struct LookaheadTally {
     within_5e2: u32,
 }
 
+#[cfg(test)]
 impl LookaheadTally {
     /// Score one speculative `spec_h2` against the exact `h2`.
     fn score(&mut self, spec_h2: Tensor<3>, h2: &Tensor<3>) {
@@ -2601,6 +2611,7 @@ impl LookaheadTally {
     }
 }
 
+#[cfg(test)]
 /// The rope tables and mask, built once on the entry device, as a layer on
 /// `device` needs them (a no-op for the entry device itself).
 fn tables_on(
@@ -2625,6 +2636,7 @@ fn tables_on(
     (cos_l, sin_l, mask_l)
 }
 
+#[cfg(test)]
 /// Join the in-flight remote FFN partial (`resolve`, from
 /// [`LoadedQwen35::enqueue_remote_ffn`]) and add it into the local `ffn`;
 /// a partial that never materialized leaves `ffn` as it is.
@@ -2652,6 +2664,7 @@ fn merge_pending(
     }
 }
 
+#[cfg(test)]
 /// Add the resolved remote FFN partial `remote` `[b·t, hidden]` into the
 /// local `ffn`, with the residual probe and the first-op timing probes
 /// around it.
@@ -2682,6 +2695,7 @@ fn merge_remote(li: usize, x: &Tensor<3>, ffn: Tensor<3>, remote: Tensor<2>) -> 
     ffn.add(remote)
 }
 
+#[cfg(test)]
 /// Residual-geometry probe (`MUMMU_RESIDUAL_PROBE=1`): the radial split
 /// `N(a+b) = alpha*N(a) + rstd(a+b)*(g.*b_perp)` is exact, so lookahead's
 /// commit-mode viability is the size of `b_perp` against `a` — measured,
@@ -2713,6 +2727,7 @@ fn residual_probe_report(li: usize, a: Tensor<3>, remote: &Tensor<3>) {
     }
 }
 
+#[cfg(test)]
 /// `MUMMU_LAYER_TRACE`: the residual after layer `li`.
 fn trace_residual(li: usize, x: &Tensor<3>) {
     let v = x
@@ -2781,7 +2796,6 @@ mod tests {
             config: cfg,
             tokenizer_config: None,
             ffn_pool: None,
-            ffn_skip_tau: 0.0,
             ffn_plan: None,
             graph: std::sync::OnceLock::new(),
         }
@@ -2793,7 +2807,6 @@ mod tests {
     fn graph_forward_matches_private_forward() {
         let m = toy_model();
         let device = crate::backend::cpu_device();
-        assert!(m.plain_graph().is_some());
         let v = |t: Tensor<2>| t.into_data().convert::<f32>().try_to_vec::<f32>().unwrap();
         let (mut a, mut b) = (m.new_cache(), m.new_cache());
         let prompt = [3u32, 17, 42, 9, 60];
@@ -2803,6 +2816,18 @@ mod tests {
             let r = v(m.forward_impl(&[t], 5 + i, &mut a, &device, true).unwrap());
             assert_eq!(r, v(m.forward(&[t], 5 + i, &mut b, &device)), "decode step {i}");
         }
+    }
+
+    /// Real Qwen3.5 (`MUMMU_QWEN35_GGUF`): private forward vs graph.
+    #[test]
+    #[ignore = "needs MUMMU_QWEN35_GGUF"]
+    fn real_graph_parity() {
+        let path = std::path::PathBuf::from(std::env::var_os("MUMMU_QWEN35_GGUF").expect("MUMMU_QWEN35_GGUF"));
+        let device = crate::backend::cpu_device();
+        let m = load_from_gguf(&path, &device).unwrap();
+        let (mut a, mut b) = (m.new_cache(), m.new_cache());
+        let prompt: Vec<u32> = vec![248045, 846, 198, 3710, 369, 279, 6511, 314, 9338, 30, 248046, 198, 248045, 74455, 198];
+        crate::onboard::tests::real_parity("qwen3.5-2b bf16", &prompt, 8, |i, p| m.forward_impl(i, p, &mut a, &device, true).unwrap(), |i, p| m.forward(i, p, &mut b, &device));
     }
 
     /// The load-bearing invariant for BOTH caches (attention KV and the
@@ -3024,7 +3049,6 @@ mod tests {
             config: cfg.clone(),
             tokenizer_config: None,
             ffn_pool: None,
-            ffn_skip_tau: 0.0,
             ffn_plan: None,
             graph: std::sync::OnceLock::new(),
         };
@@ -3060,7 +3084,6 @@ mod tests {
             config: cfg_folded,
             tokenizer_config: None,
             ffn_pool: None,
-            ffn_skip_tau: 0.0,
             ffn_plan: None,
             graph: std::sync::OnceLock::new(),
         };
@@ -3089,7 +3112,6 @@ mod tests {
             config: cfg,
             tokenizer_config: None,
             ffn_pool: None,
-            ffn_skip_tau: 0.0,
             ffn_plan: None,
             graph: std::sync::OnceLock::new(),
         };
@@ -3434,7 +3456,6 @@ mod tests {
             },
             tokenizer_config: None,
             ffn_pool: None,
-            ffn_skip_tau: 0.0,
             ffn_plan: None,
             graph: std::sync::OnceLock::new(),
         };
@@ -3503,7 +3524,6 @@ mod tests {
             config: cfg.clone(),
             tokenizer_config: None,
             ffn_pool: None,
-            ffn_skip_tau: 0.0,
             ffn_plan: None,
             graph: std::sync::OnceLock::new(),
         };
@@ -3515,7 +3535,6 @@ mod tests {
             },
             tokenizer_config: None,
             ffn_pool: None,
-            ffn_skip_tau: 0.0,
             ffn_plan: None,
             graph: std::sync::OnceLock::new(),
         };
@@ -3788,7 +3807,6 @@ mod tests {
             config: cfg,
             tokenizer_config: None,
             ffn_pool: None,
-            ffn_skip_tau: 0.0,
             ffn_plan: None,
             graph: std::sync::OnceLock::new(),
         };

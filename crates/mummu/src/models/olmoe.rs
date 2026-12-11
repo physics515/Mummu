@@ -688,6 +688,18 @@ mod tests {
         }
     }
 
+    /// Real OLMoE Q4 (`MUMMU_OLMOE_GGUF`): hand-written forward vs graph.
+    #[test]
+    #[ignore = "needs MUMMU_OLMOE_GGUF"]
+    fn real_graph_parity() {
+        let path = std::path::PathBuf::from(std::env::var_os("MUMMU_OLMOE_GGUF").expect("MUMMU_OLMOE_GGUF"));
+        let device = crate::backend::cpu_device();
+        let m = load_from_gguf_quantized(&path, &device, crate::quant::QuantPolicy::Q4).unwrap();
+        let (mut a, mut b) = (m.new_cache(), m.new_cache());
+        let prompt: Vec<u32> = vec![50279, 29, 4537, 49651, 187, 1276, 310, 253, 5347, 273, 6181, 32, 187, 29, 93, 515, 5567, 49651, 187];
+        crate::onboard::tests::real_parity("olmoe q4", &prompt, 8, |i, p| m.forward_reference(i, p, &mut a, &device), |i, p| m.forward(i, p, &mut b, &device));
+    }
+
     /// A synthetic toy `MoE` config: 4 experts, top-2, MHA, untied head.
     fn toy_config() -> OlmoeConfig {
         OlmoeConfig {

@@ -56,6 +56,47 @@ pub struct PartFfn {
     pub pool: Arc<ExpertPool>,
     /// This FFN's row in `pool`.
     pub layer: usize,
+    /// More of the same FFN held elsewhere: a partitioned pack's remote
+    /// clusters (other tiers / devices), summed onto the local part.
+    pub remote: Option<Remote>,
+}
+
+/// The remote share of a partitioned FFN: its row of the tiered pool, and
+/// the working-set schedule that stages that row before it runs.
+#[derive(Clone)]
+pub struct Remote {
+    pub pool: Arc<ExpertPool>,
+    pub layer: usize,
+    pub plan: Option<Arc<crate::workingset::Plan>>,
+}
+
+/// A folded Hadamard basis's per-device constants (the source is the
+/// model's runtime; each node resolves it on its own device).
+#[derive(Clone)]
+pub struct Rot(pub Arc<dyn Fn(&burn::tensor::Device) -> Arc<crate::nn::hadamard::DeviceConsts> + Send + Sync>);
+
+impl Rot {
+    /// The constants on `device`.
+    #[must_use]
+    pub fn on(&self, device: &burn::tensor::Device) -> Arc<crate::nn::hadamard::DeviceConsts> {
+        (self.0)(device)
+    }
+}
+
+/// A node's folded projections: which weights are stored in the rotated
+/// basis, and the rotation.
+#[derive(Clone)]
+pub struct Folds {
+    pub rot: Rot,
+    pub folds: crate::nn::hadamard::LayerFolds,
+}
+
+impl Folds {
+    /// The block-level fold argument on `device`.
+    #[must_use]
+    pub fn on(&self, device: &burn::tensor::Device) -> crate::nn::hadamard::LayerHadamard {
+        crate::nn::hadamard::LayerHadamard { consts: self.rot.on(device), folds: self.folds }
+    }
 }
 
 /// Conv parameters of the (pending) shared conv lowering — another branch
@@ -100,12 +141,18 @@ pub enum Block {
         output_gate: bool,
         /// Index into the cache's per-node state.
         state: usize,
+        /// Folded projections, when the checkpoint stores some rotated.
+        had: Option<Folds>,
     },
     Delta {
         net: GatedDeltaNet,
         cfg: GatedDeltaNetConfig,
         state: usize,
+        had: Option<Folds>,
     },
+    /// Apply (or invert) a Hadamard rotation: a rotated token table's
+    /// restore after the gather, a folded head's input.
+    Rotate { rot: Rot, inverse: bool },
     ShortConv {
         conv: ShortConv,
         kernel: usize,
@@ -157,6 +204,7 @@ impl Block {
             Self::Linear(_) => "linear",
             Self::Attn { .. } => "attn",
             Self::Delta { .. } => "delta",
+            Self::Rotate { .. } => "rotate",
             Self::ShortConv { .. } => "short_conv",
             Self::Ffn(_) => "ffn",
             Self::Moe { .. } => "moe",
@@ -197,6 +245,10 @@ pub struct Node {
     pub take: Vec<bool>,
     pub output: Slot,
     pub origin: Origin,
+    /// Where the node runs (its weights' device); `None` = the run's
+    /// device. Inputs move here when they live elsewhere — a model split
+    /// across devices crosses once per change of placement.
+    pub device: Option<burn::tensor::Device>,
 }
 
 /// What a graph consumes and produces.
@@ -260,6 +312,7 @@ impl Graph {
             inputs: inputs.to_vec(),
             output,
             origin,
+            device: None,
         });
         self.nodes.len() - 1
     }

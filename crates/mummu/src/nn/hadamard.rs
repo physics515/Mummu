@@ -619,6 +619,7 @@ impl LayerFolds {
 
 /// One layer's fold flags with the constants on that layer's device — what
 /// the block forwards take.
+#[derive(Clone)]
 pub struct LayerHadamard {
     pub consts: Arc<DeviceConsts>,
     pub folds: LayerFolds,
