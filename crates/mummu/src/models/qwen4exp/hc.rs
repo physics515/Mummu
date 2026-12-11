@@ -25,28 +25,8 @@
 use burn::module::{Module, Param};
 use burn::nn::Linear;
 use burn::tensor::{DType, Tensor, activation};
+pub(super) use crate::nn::linear as linear3;
 use mummu_num::f32_from_usize;
-
-/// `Linear::forward` without touching the weight's shape — the stand-in for
-/// `qwen35::qlinear` until that is `pub(crate)`. burn's `Linear` unsqueezes
-/// the weight to the input rank, and a reshape on **packed** quantized
-/// storage is broken (the physical element count differs from the logical
-/// one), so the FLOAT input is flattened to `[b·t, in]` instead and the
-/// weight goes into the matmul exactly as stored (`[in, out]`). Decode-shape
-/// quantized weights take the packed GEMV, as in qwen35.
-pub(super) fn linear3(lin: &Linear, x: Tensor<3>) -> Tensor<3> {
-    debug_assert!(lin.bias.is_none(), "qwen4exp projections are bias-free");
-    let [b, t, d_in] = x.dims();
-    let weight = lin.weight.val(); // [in, out]
-    let [w_in, d_out] = weight.dims();
-    assert_eq!(
-        w_in, d_in,
-        "projection expects {w_in} input features, got {d_in}"
-    );
-    let x2 = crate::nn::refarith::linear_input2(x.reshape([b * t, d_in]), d_in, d_out);
-    let out = crate::nn::try_q4s_gemv(&x2, &weight).unwrap_or_else(|| x2.matmul(weight));
-    out.reshape([b, t, d_out])
-}
 
 /// A bias-free `Linear` around a ready `[in, out]` weight (possibly packed).
 /// Building the struct directly skips `LinearConfig::init`'s random fill,

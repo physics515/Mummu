@@ -536,7 +536,7 @@ impl CausalLm for LoadedQwen3 {
             "lm_head presence must match the config's tie flag"
         );
         if let Some(head) = &self.model.lm_head {
-            head.forward(last) // [1, vocab]
+            crate::nn::linear2(head, last) // [1, vocab]
         } else {
             let w = self.model.embed_tokens.weight.val(); // [vocab, hidden]
             last.matmul(w.swap_dims(0, 1)) // [1, vocab]
@@ -771,7 +771,7 @@ impl crate::capture::StaticDecode for LoadedQwen3 {
         }
         let last = self.model.norm.forward(x).reshape([slots, cfg.hidden_size]);
         if let Some(head) = &self.model.lm_head {
-            head.forward(last)
+            crate::nn::linear2(head, last)
         } else {
             let w = self.model.embed_tokens.weight.val();
             last.matmul(w.swap_dims(0, 1))

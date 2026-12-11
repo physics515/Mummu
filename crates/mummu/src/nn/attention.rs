@@ -241,21 +241,19 @@ impl GqaAttention {
         // transpose + RoPE — the LFM2 ordering, validated against Ollama.
         // Placement (per-head vs whole-projection) follows the loaded norm's
         // own width; see `qk_norm_forward`.
-        let query = self.q_proj.forward(x.clone());
+        let query = super::linear(&self.q_proj, x.clone());
         let query = match &self.q_norm {
             Some(norm) => qk_norm_forward(norm, query, nh, hd),
             None => query.reshape([b, t, nh, hd]),
         }
         .swap_dims(1, 2);
-        let k_new = self.k_proj.forward(x.clone());
+        let k_new = super::linear(&self.k_proj, x.clone());
         let k_new = match &self.k_norm {
             Some(norm) => qk_norm_forward(norm, k_new, nkv, hd),
             None => k_new.reshape([b, t, nkv, hd]),
         }
         .swap_dims(1, 2);
-        let v_new = self
-            .v_proj
-            .forward(x)
+        let v_new = super::linear(&self.v_proj, x)
             .reshape([b, t, nkv, hd])
             .swap_dims(1, 2);
 
@@ -291,7 +289,7 @@ impl GqaAttention {
             .matmul(values)
             .swap_dims(1, 2)
             .reshape([b, t, nh * hd]);
-        self.o_proj.forward(ctx)
+        super::linear(&self.o_proj, ctx)
     }
 }
 
@@ -326,21 +324,19 @@ impl GqaAttention {
             nkv >= 1 && nh.is_multiple_of(nkv),
             "GQA forward: num_heads ({nh}) must be a positive multiple of num_kv_heads ({nkv})"
         );
-        let query = self.q_proj.forward(x.clone());
+        let query = super::linear(&self.q_proj, x.clone());
         let query = match &self.q_norm {
             Some(norm) => qk_norm_forward(norm, query, nh, hd),
             None => query.reshape([b, t, nh, hd]),
         }
         .swap_dims(1, 2);
-        let k_new = self.k_proj.forward(x.clone());
+        let k_new = super::linear(&self.k_proj, x.clone());
         let k_new = match &self.k_norm {
             Some(norm) => qk_norm_forward(norm, k_new, nkv, hd),
             None => k_new.reshape([b, t, nkv, hd]),
         }
         .swap_dims(1, 2);
-        let v_new = self
-            .v_proj
-            .forward(x)
+        let v_new = super::linear(&self.v_proj, x)
             .reshape([b, t, nkv, hd])
             .swap_dims(1, 2);
 
@@ -370,7 +366,7 @@ impl GqaAttention {
             .add(step.mask.clone().cast(DType::F32));
         let probs = activation::softmax(scores, 3).cast(ambient);
         let ctx = probs.matmul(values.cast(ambient)).reshape([b, t, nh * hd]);
-        self.o_proj.forward(ctx)
+        super::linear(&self.o_proj, ctx)
     }
 }
 

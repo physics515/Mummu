@@ -470,34 +470,9 @@ fn pick(on: bool, transformed: Option<&Tensor<3>>, plain: &Tensor<3>) -> Tensor<
     }
 }
 
-/// `Linear::forward` without touching the weight's shape: burn's Linear
-/// unsqueezes the weight to the input rank, and a reshape on **packed**
-/// quantized storage is broken in burn 0.21 (physical element count differs
-/// from the logical one — measured with Q4 on flex AND wgpu, 2026-08-21).
-/// Flatten the FLOAT input instead; the weight goes into the matmul as-is.
-/// All qwen35 projections are bias-free.
-pub(crate) fn qlinear(lin: &Linear, x: Tensor<3>) -> Tensor<3> {
-    debug_assert!(lin.bias.is_none(), "qwen35 projections are bias-free");
-    let [b, t, d_in] = x.dims();
-    let weight = lin.weight.val(); // [in, out]
-    let d_out = weight.dims()[1];
-    let x2 = crate::nn::refarith::linear_input2(x.reshape([b * t, d_in]), d_in, d_out);
-    // Decode-shape quantized weights take the packed GEMV (reads the
-    // stored bytes directly; on flex that is the i8 slab at 1.125 B/elem
-    // against the 4 B/elem an f32 slab moves). Anything else — prefill,
-    // float weights — keeps the plain matmul.
-    let out = crate::nn::try_q4s_gemv(&x2, &weight).unwrap_or_else(|| x2.matmul(weight));
-    out.reshape([b, t, d_out])
-}
-
-/// The 2-D twin of [`qlinear`] (the lm-head path).
-pub(crate) fn qlinear2(lin: &Linear, x: Tensor<2>) -> Tensor<2> {
-    debug_assert!(lin.bias.is_none(), "qwen35 projections are bias-free");
-    let weight = lin.weight.val();
-    let [w_in, w_out] = weight.dims();
-    let x = crate::nn::refarith::linear_input2(x, w_in, w_out);
-    crate::nn::try_q4s_gemv(&x, &weight).unwrap_or_else(|| x.matmul(weight))
-}
+/// The shared linear path ([`crate::nn::linear`]); kept as names for the
+/// qwen35-family call sites.
+pub(crate) use crate::nn::{linear as qlinear, linear2 as qlinear2};
 
 /// A bias-free `Linear` — every qwen35 projection is one ([`qlinear`]
 /// asserts it).

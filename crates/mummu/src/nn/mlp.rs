@@ -55,9 +55,9 @@ impl SwiGluMlp {
     /// `[b, t, hidden]` → `[b, t, hidden]`.
     #[must_use]
     pub fn forward(&self, x: Tensor<3>) -> Tensor<3> {
-        let gate = activation::silu(self.gate_proj.forward(x.clone()));
-        let up = self.up_proj.forward(x);
-        self.down_proj.forward(gate.mul(up))
+        let gate = activation::silu(super::linear(&self.gate_proj, x.clone()));
+        let up = super::linear(&self.up_proj, x);
+        super::linear(&self.down_proj, gate.mul(up))
     }
 }
 

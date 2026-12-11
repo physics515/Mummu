@@ -516,7 +516,7 @@ impl CausalLm for LoadedQwen2 {
         );
         if let Some(head) = &self.model.lm_head {
             // Untied: the checkpoint's own head projection.
-            head.forward(last) // [1, vocab]
+            crate::nn::linear2(head, last) // [1, vocab]
         } else {
             // Tied lm-head: logits = last_hidden @ embed_weight^T.
             let w = self.model.embed_tokens.weight.val(); // [vocab, hidden]
