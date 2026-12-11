@@ -14,6 +14,7 @@ pub mod qwen2;
 pub mod qwen3;
 pub mod qwen35;
 pub mod qwen4exp;
+pub mod whisper;
 
 /// Upper bound on one [`CausalLm::warm_up`] call.
 ///
