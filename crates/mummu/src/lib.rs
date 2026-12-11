@@ -34,6 +34,7 @@ pub mod attn_config;
 /// components, with repeated-measure confidence intervals (SPEC 2).
 ///
 pub mod attrib;
+pub mod audio;
 pub mod auto;
 pub mod backend;
 pub mod batch;
