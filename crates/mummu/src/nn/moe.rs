@@ -14,7 +14,7 @@
 use burn::module::{Module, Param};
 use burn::nn::{Linear, LinearConfig};
 use burn::tensor::{DType, Device, Distribution, Int, Tensor, TensorData, activation};
-use mummu_num::{f32_from_usize, f64_from_u64, f64_from_usize, trunc_u64};
+use mummu_num::{f64_from_u64, f64_from_usize, trunc_u64};
 
 /// The expert bank: `num_experts` `SwiGLU` MLPs as three fused params in
 /// `[experts, out, in]` layout (the row-major twin of ggml's
@@ -166,10 +166,11 @@ impl SparseMoe {
         // whole bank ([1, bt, h] broadcast against [e, h, *]), then the weight
         // rows zero out the unrouted experts in the reduction.
         let xb = xt.reshape([1, bt, h]);
-        let gate = xb.clone().matmul(self.experts.gate.val().swap_dims(1, 2)); // [e, bt, inter]
-        let up = xb.matmul(self.experts.up.val().swap_dims(1, 2));
+        let bank = super::linear::project_bank;
+        let gate = bank(xb.clone(), self.experts.gate.val()); // [e, bt, inter]
+        let up = bank(xb, self.experts.up.val());
         let acts = activation::silu(gate).mul(up);
-        let out = acts.matmul(self.experts.down.val().swap_dims(1, 2)); // [e, bt, h]
+        let out = bank(acts, self.experts.down.val()); // [e, bt, h]
         let w_per_expert = weights.swap_dims(0, 1).reshape([n_experts, bt, 1]);
         out.mul(w_per_expert)
             .sum_dim(0) // [1, bt, h]
@@ -188,6 +189,33 @@ pub struct ExpertWeights {
     pub up: Param<Tensor<2>>,
     /// `[intermediate, hidden]` — back to the model width.
     pub down: Param<Tensor<2>>,
+}
+
+impl ExpertWeights {
+    /// `SwiGLU` over `x [rows, hidden]` → `[rows, hidden]`, every projection
+    /// through the one linear path ([`super::linear::project`]): packed Q4
+    /// GEMV/GEMM for quantized experts, a plain matmul for float ones.
+    #[must_use]
+    pub fn swiglu(&self, x: Tensor<2>) -> Tensor<2> {
+        self.swiglu_with(x, &|p| p.val())
+    }
+
+    /// [`Self::swiglu`] with each weight prepared by `prep` first (the
+    /// dequantize-first fallback after a native-kernel panic).
+    fn swiglu_with(&self, x: Tensor<2>, prep: &dyn Fn(&Param<Tensor<2>>) -> Tensor<2>) -> Tensor<2> {
+        use super::linear::project;
+        let acts = activation::silu(project(x.clone(), prep(&self.gate))).mul(project(x, prep(&self.up)));
+        project(acts, prep(&self.down))
+    }
+
+    /// Per-row `sum(silu(x · gate)²)`: the router's energy proxy.
+    fn gate_energy(&self, x: Tensor<2>) -> Tensor<1> {
+        let [rows, _] = x.dims();
+        activation::silu(super::linear::project(x, self.gate.val()))
+            .powf_scalar(2.0)
+            .sum_dim(1)
+            .reshape([rows])
+    }
 }
 
 /// The P9 `MoE` variant of [`SparseMoe`]: the same router, but experts as
@@ -256,14 +284,14 @@ impl SparseMoePerExpert {
         pool.score_prediction(layer, &routing);
         if let Some(nx) = next.filter(|_| pool.prefetching()) {
             let device = xt.device();
-            let logits = nx.gate.forward(xt.clone());
+            let logits = super::linear2(&nx.gate, xt.clone()).cast(DType::F32);
             let scores: Vec<f32> = activation::softmax(logits, 1)
                 .sum_dim(0)
                 .into_data()
                 .convert::<f32>()
                 .try_to_vec::<f32>()
                 .unwrap_or_default();
-            pool.predict_and_stage(layer + 1, &scores, top_k, budget_bytes, &device);
+            pool.predict_and_stage(layer + 1, &scores, pool.top_k(top_k), budget_bytes, &device);
         }
         pool.run_layer(layer, xt, &routing).reshape([b, t, h])
     }
@@ -343,10 +371,7 @@ impl SparseMoePerExpert {
                 (&device, crate::backend::int_dtype(&device)),
             );
             let x_e = xt.clone().select(0, rows_t.clone()); // [n, h]
-            let w = &self.experts[expert];
-            let acts =
-                activation::silu(x_e.clone().matmul(w.gate.val())).mul(x_e.matmul(w.up.val()));
-            let y = acts.matmul(w.down.val()); // [n, h]
+            let y = self.experts[expert].swiglu(x_e); // [n, h]
             let scale = Tensor::<1>::from_data(
                 burn::tensor::TensorData::new(weights, [n]),
                 (&device, crate::backend::float_dtype(&device)),
@@ -384,10 +409,38 @@ impl MoeFfn {
         norm_topk_prob: bool,
         pool: Option<(&ExpertPool, usize)>,
     ) -> Tensor<3> {
+        self.forward_next(x, top_k, norm_topk_prob, pool, None)
+    }
+
+    /// [`Self::forward`] with the next layer's `MoE` (when there is one):
+    /// a pooled per-expert layer takes the pool's (auto-tuned) top-k cap and
+    /// runs [`SparseMoePerExpert::forward_pooled_lookahead`], so with
+    /// prefetch on the next layer's likely experts are staged meanwhile.
+    #[must_use]
+    pub fn forward_next(
+        &self,
+        x: Tensor<3>,
+        top_k: usize,
+        norm_topk_prob: bool,
+        pool: Option<(&ExpertPool, usize)>,
+        next: Option<&Self>,
+    ) -> Tensor<3> {
         match (self, pool) {
             (Self::Fused(m), _) => m.forward(x, top_k, norm_topk_prob),
             (Self::PerExpert(m), Some((pool, layer))) => {
-                m.forward_pooled(x, top_k, norm_topk_prob, pool, layer)
+                let next = match next {
+                    Some(Self::PerExpert(n)) => Some(n),
+                    _ => None,
+                };
+                m.forward_pooled_lookahead(
+                    x,
+                    pool.top_k(top_k),
+                    norm_topk_prob,
+                    pool,
+                    layer,
+                    next,
+                    pool.prefetch_budget(),
+                )
             }
             (Self::PerExpert(m), None) => m.forward(x, top_k, norm_topk_prob),
         }
@@ -468,6 +521,19 @@ pub trait ExpertExec: Send + Sync {
     /// prefetch). Default: nothing — an executor pinned to one device is
     /// already where it will run, so staging it is a no-op rather than an
     /// error.
+    /// Does [`Self::stage`] do anything (a host-backed copy that can be
+    /// brought to a device, or a file-backed bank that can be read ahead)?
+    /// Lookahead prefetch, the miss split and stage-based hot placement are
+    /// offered only for pools that hold such executors.
+    fn stageable(&self) -> bool {
+        false
+    }
+
+    /// Device bytes staging this executor would take (what lookahead and
+    /// hot placement budget against), staged or not.
+    fn stage_bytes(&self) -> u64 {
+        self.resident_bytes()
+    }
     fn stage(&self, _device: &Device) {}
 
     /// Release a staged device copy (the working set's eviction). Default:
@@ -548,10 +614,8 @@ where
             burn::tensor::TensorData::new(x.to_vec(), [rows, hidden]),
             (&self.device, crate::backend::float_dtype(&self.device)),
         );
-        let w = &self.weights;
-        let acts = activation::silu(xt.clone().matmul(compute_weight(&w.gate)))
-            .mul(xt.matmul(compute_weight(&w.up)));
-        acts.matmul(compute_weight(&w.down))
+        self.weights
+            .swiglu(xt)
             .into_data()
             .convert::<f32>()
             .try_to_vec::<f32>()
@@ -567,34 +631,24 @@ where
 
     fn run_tensor_resident(&self, x: Tensor<2>) -> Tensor<2> {
         let xt = crate::backend::move_to(x, &self.device);
-        let w = &self.weights;
         // After a caught kernel-gap panic, `native_ok` is false and packed
         // weights are dequantized up front — the path that is correct at
         // every width, at measured-identical speed for a single group.
-        let native = self.native_ok.load(std::sync::atomic::Ordering::Relaxed);
-        // At decode shape with a Q4S weight, the packed GEMV reads the
-        // stored nibbles directly — no dequant transient, no f32 weight
-        // traffic (nn/packed_gemv.rs). Its launch errors surface at the
-        // caller's readback, inside the same catch that guards q_matmul,
-        // so the downgrade contract is unchanged.
-        let mm = |xin: &Tensor<2>, p: &burn::module::Param<Tensor<2>>| -> Tensor<2> {
-            if native {
-                let wv = p.val();
-                if let Some(y) = crate::nn::packed_gemv::try_q4s_gemv(xin, &wv) {
-                    return y;
-                }
-                xin.clone().matmul(compute_weight(p))
-            } else {
+        // Otherwise the one linear path: at decode shape with a Q4S weight
+        // the packed GEMV reads the stored nibbles directly; its launch
+        // errors surface at the caller's readback, inside the same catch
+        // that guards q_matmul, so the downgrade contract is unchanged.
+        if self.native_ok.load(std::sync::atomic::Ordering::Relaxed) {
+            self.weights.swiglu(xt)
+        } else {
+            self.weights.swiglu_with(xt, &|p| {
                 let t = p.val();
-                let t = match t.dtype() {
+                match t.dtype() {
                     DType::QFloat(_) => t.dequantize(),
                     _ => t,
-                };
-                xin.clone().matmul(t)
-            }
-        };
-        let acts = activation::silu(mm(&xt, &w.gate)).mul(mm(&xt, &w.up));
-        mm(&acts, &w.down)
+                }
+            })
+        }
     }
 
     fn on_host(&self) -> bool {
@@ -611,9 +665,8 @@ where
             burn::tensor::TensorData::new(x.to_vec(), [rows, hidden]),
             (&self.device, crate::backend::float_dtype(&self.device)),
         );
-        activation::silu(xt.matmul(compute_weight(&self.weights.gate)))
-            .powf_scalar(2.0)
-            .sum_dim(1)
+        self.weights
+            .gate_energy(xt)
             .into_data()
             .convert::<f32>()
             .try_to_vec::<f32>()
@@ -621,145 +674,16 @@ where
     }
 }
 
-/// A pooled expert's weight, ready to multiply.
-///
-/// A quantized weight is handed to `matmul` **as-is** when this device's
-/// backend multiplies it natively — that reads 4–8x fewer weight bytes and
-/// skips materializing an f32 copy. Where the native path is broken it is
-/// dequantized first instead (transient; the `Param` stays quantized).
-///
-/// Which backends work is a property of the burn version and the device, so
-/// it is **probed**, not hardcoded — see [`native_qmatmul_ok`].
+/// A pooled expert's weight, ready to multiply (see
+/// [`crate::nn::linear::matmul_ready`]).
+#[cfg(test)]
 fn compute_weight(w: &Param<Tensor<2>>) -> Tensor<2> {
-    let t = w.val();
-    match t.dtype() {
-        // wgpu: dequantize the 8-BIT family before the multiply — and only
-        // that family. This is not the retracted "wgpu Q4 is broken" claim
-        // of 2026-08-23 (a probe artifact); it has a production backtrace:
-        // burn 0.22's wgpu q_matmul panics at cubecl-std quant/view.rs:223
-        // ("quantized view float vector size 1 must be a positive multiple
-        // of num_quants 4") when the kernel chosen for an m=1 decode step
-        // vectorizes the float side at 1. `num_quants 4` is four values per
-        // u32 — the 8-bit schemes. Q4S packs eight and has never produced
-        // this panic in any log; a blanket wgpu-dequantize guard was tried
-        // and traded the panic for something worse: dequantizing every Q4
-        // group churned ~90-210 MB f32 transients through a pool that
-        // allocates ~1 GiB chunks, and OOM-killed generations once other
-        // apps held part of the card. Narrow beats broad here:
-        //   Q8-family -> dequantize (small groups, tiny transients, covers
-        //                the entire observed panic family);
-        //   Q4S       -> native, zero transients (speed measured identical
-        //                either way: 1.61 ms both, bit-identical results).
-        // CUDA keeps the probed native path for everything.
-        DType::QFloat(scheme)
-            if is_wgpu(&t.device())
-                && matches!(
-                    scheme.value,
-                    burn::tensor::quantization::QuantValue::Q8S
-                        | burn::tensor::quantization::QuantValue::Q8F
-                        | burn::tensor::quantization::QuantValue::E4M3
-                        | burn::tensor::quantization::QuantValue::E5M2
-                ) =>
-        {
-            t.dequantize()
-        }
-        DType::QFloat(_) if native_qmatmul_ok(&t.device(), t.dtype()) => t,
-        DType::QFloat(_) => t.dequantize(),
-        _ => t,
-    }
+    super::linear::matmul_ready(w.val())
 }
 
-/// Is this a wgpu device? burn 0.22 selects backends by runtime `Device`
-/// value and exposes no kind accessor, so the debug form is the handle
-/// available. Covers the discrete and integrated adapters alike.
+#[cfg(test)]
 fn is_wgpu(device: &Device) -> bool {
-    format!("{device:?}").contains("Wgpu")
-}
-
-/// Does this device multiply a quantized weight natively — without panicking,
-/// and with the right answer?
-///
-/// Probed once per (device, scheme) and cached. Burn 0.21's CUDA `q_matmul`
-/// panicked in kernel expansion; 0.22 fixed CUDA but wgpu still panics on Q4,
-/// and upstream's own autotune candidates are documented as panicking "on the
-/// level rather than declining it". A capability that varies by version,
-/// backend and dtype is exactly the kind that should be measured on the
-/// machine in front of us rather than asserted from a table.
-///
-/// Conservative by construction: any panic, or an answer that disagrees with
-/// the dequantized path, means "no".
-fn native_qmatmul_ok(device: &Device, dtype: DType) -> bool {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-
-    static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
-    let key = format!("{device:?}/{dtype:?}");
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(&hit) = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&key)
-    {
-        return hit;
-    }
-
-    // Small enough to be free, wide enough to cross a quantization block.
-    let (k, n) = (64usize, 64usize);
-    let ok = std::panic::catch_unwind(|| {
-        let x = Tensor::<2>::from_data(
-            burn::tensor::TensorData::new(vec![0.5f32; k], [1, k]),
-            (device, crate::backend::float_dtype(device)),
-        );
-        let weight = Tensor::<2>::from_data(
-            burn::tensor::TensorData::new(
-                (0..k * n)
-                    .map(|i| (f32_from_usize(i % 17) - 8.0) * 0.1)
-                    .collect::<Vec<f32>>(),
-                [k, n],
-            ),
-            (device, crate::backend::float_dtype(device)),
-        );
-        let DType::QFloat(scheme) = dtype else {
-            return false;
-        };
-        let qw = weight.quantize_dynamic(&scheme);
-        let native = x
-            .clone()
-            .matmul(qw.clone())
-            .into_data()
-            .convert::<f32>()
-            .try_to_vec::<f32>();
-        let deq = x
-            .matmul(qw.dequantize())
-            .into_data()
-            .convert::<f32>()
-            .try_to_vec::<f32>();
-        match (native, deq) {
-            (Ok(native_out), Ok(deq_out)) => {
-                // Agreement, not just absence of a panic: a native path that
-                // silently computes something else is worse than one that fails.
-                let scale = deq_out.iter().map(|val| val.abs()).fold(1e-3, f32::max);
-                native_out
-                    .iter()
-                    .zip(&deq_out)
-                    .all(|(nv, dv)| (nv - dv).abs() <= 0.05 * scale)
-            }
-            _ => false,
-        }
-    })
-    .unwrap_or(false);
-
-    if !ok {
-        // Worth saying once: it silently costs bandwidth on every matmul.
-        eprintln!(
-            "[mummu] {key}: no usable native quantized matmul — dequantizing before each matmul"
-        );
-    }
-    cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(key, ok);
-    ok
+    super::linear::is_wgpu(device)
 }
 
 /// An expert whose weights live in **host RAM**, staged onto a device only
@@ -859,6 +783,27 @@ impl ExpertExec for StagedExpert {
         self.stage_on(device);
     }
 
+    fn stageable(&self) -> bool {
+        true
+    }
+
+    fn stage_bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    fn gate_energy(&self, x: &[f32], rows: usize, hidden: usize) -> Vec<f32> {
+        let xt = Tensor::<2>::from_data(
+            burn::tensor::TensorData::new(x.to_vec(), [rows, hidden]),
+            (&self.host_device, crate::backend::float_dtype(&self.host_device)),
+        );
+        self.host
+            .gate_energy(xt)
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .expect("gate energy read back")
+    }
+
     fn evict(&self) {
         self.evict_copy();
     }
@@ -909,9 +854,7 @@ impl ExpertExec for StagedExpert {
             }
         };
         let xt = crate::backend::move_to(x, &device);
-        let acts = activation::silu(xt.clone().matmul(compute_weight(&w.gate)))
-            .mul(xt.matmul(compute_weight(&w.up)));
-        crate::backend::move_to(acts.matmul(compute_weight(&w.down)), &caller)
+        crate::backend::move_to(w.swiglu(xt), &caller)
     }
 }
 
@@ -941,6 +884,18 @@ pub struct ExpertPool {
     predicted: std::sync::Mutex<std::collections::HashMap<usize, Vec<usize>>>,
     /// Prediction (hits, predicted) since enable — self-disable input.
     predict_score: [std::sync::atomic::AtomicU64; 2],
+    /// Bytes one lookahead may stage (`u64::MAX`: only `k` bounds it).
+    prefetch_budget: std::sync::atomic::AtomicU64,
+    /// Per layer, the experts a prediction staged (not already resident):
+    /// evicted again once that layer has run, unless placement made them
+    /// hot — lookahead never grows residency beyond one layer ahead.
+    transient: std::sync::Mutex<std::collections::HashMap<usize, Vec<usize>>>,
+    /// Miss split target: `Some(device)` sends a tuned share of a routed
+    /// layer's non-resident experts there (staged for the call) while the
+    /// host computes the rest; `None` = every miss computes on the host.
+    miss_device: std::sync::RwLock<Option<Device>>,
+    /// Per layer, the AIMD controller over that share (per-mille).
+    miss_ctl: std::sync::Mutex<std::collections::HashMap<usize, crate::adapt::Controller>>,
 }
 
 impl ExpertPool {
@@ -974,6 +929,10 @@ impl ExpertPool {
                 std::sync::atomic::AtomicU64::new(0),
                 std::sync::atomic::AtomicU64::new(0),
             ],
+            prefetch_budget: std::sync::atomic::AtomicU64::new(u64::MAX),
+            transient: std::sync::Mutex::new(std::collections::HashMap::new()),
+            miss_device: std::sync::RwLock::new(None),
+            miss_ctl: std::sync::Mutex::new(std::collections::HashMap::new()),
             slots: slots
                 .into_iter()
                 .map(|l| l.into_iter().map(std::sync::RwLock::new).collect())
@@ -1338,6 +1297,13 @@ impl ExpertPool {
     /// panic if an executor's partial does not read back as f32, or if an
     /// executor's native matmul fails again after the one-shot downgrade.
     pub fn run_dense_pending(&self, layer: usize, xt: &Tensor<2>) -> Option<PendingRemote> {
+        // Every cluster runs: a staged prediction for this layer was used.
+        // The previous layer has resolved by now, so its lookahead staging
+        // can go (this layer's stays until the next call).
+        self.score_ran(layer, &|_| true);
+        if let Some(prev) = layer.checked_sub(1) {
+            self.release_transient(prev);
+        }
         let n = self.row_len(layer);
         if n == 0 {
             return None;
@@ -1516,6 +1482,8 @@ impl ExpertPool {
             self.dense_rows[0].fetch_add(rows.len() as u64, std::sync::atomic::Ordering::Relaxed);
             self.dense_rows[1].fetch_add(bt as u64, std::sync::atomic::Ordering::Relaxed);
         }
+        self.score_ran(layer, &|e| rows_per_exec.get(e).is_some_and(|r| !r.is_empty()));
+        self.release_transient(layer);
         Some(Tensor::<2>::from_data(
             burn::tensor::TensorData::new(out, [bt, h]),
             (&device, crate::backend::float_dtype(&device)),
@@ -1526,6 +1494,19 @@ impl ExpertPool {
     /// `layer` runs on every row and the per-device partials are summed on
     /// the caller's device.
     fn run_dense_exact(
+        &self,
+        layer: usize,
+        execs: &[std::sync::Arc<dyn ExpertExec>],
+        xt: &Tensor<2>,
+    ) -> Option<Tensor<2>> {
+        // Every cluster runs in exact mode: any staged prediction was used.
+        self.score_ran(layer, &|_| true);
+        let out = self.run_dense_exact_inner(layer, execs, xt);
+        self.release_transient(layer);
+        out
+    }
+
+    fn run_dense_exact_inner(
         &self,
         layer: usize,
         execs: &[std::sync::Arc<dyn ExpertExec>],
@@ -1716,8 +1697,23 @@ impl ExpertPool {
         // host-overflow ones, so device work starts before host work
         // occupies the pool. Outputs are put back in expert order, so the
         // scatter (and the sum) is unchanged.
+        // Miss split: a tuned share of the non-resident experts (the ones
+        // serving the most rows first) is staged onto the split device
+        // inside its own task, so those transfers + device runs overlap the
+        // host computing the rest. They go back after the layer.
+        let started = std::time::Instant::now();
+        let split_dev = self.miss_device();
+        let mut send = vec![false; active.len()];
+        if split_dev.is_some() {
+            let mut misses: Vec<usize> = (0..active.len())
+                .filter(|&i| execs[i].stageable() && !execs[i].is_staged())
+                .collect();
+            misses.sort_by_key(|&i| std::cmp::Reverse(active[i].1.0.len()));
+            let n = miss_count(misses.len(), self.miss_fraction(layer));
+            misses.into_iter().take(n).for_each(|i| send[i] = true);
+        }
         let mut order: Vec<usize> = (0..active.len()).collect();
-        order.sort_by_key(|&i| !execs[i].is_staged());
+        order.sort_by_key(|&i| !(execs[i].is_staged() || send[i]));
         // One pinned rayon pool of the fastest CPUs instead of a thread per
         // expert; when experts are fewer than cores, each host expert's rows
         // are split across threads (a row's result does not depend on its
@@ -1730,6 +1726,11 @@ impl ExpertPool {
                 .par_iter()
                 .map(|&i| {
                     let (rows, exec) = (&active[i].1.0, &execs[i]);
+                    if send[i]
+                        && let Some(dev) = &split_dev
+                    {
+                        exec.stage(dev);
+                    }
                     let gather = |rs: &[i32]| {
                         let mut x = Vec::with_capacity(rs.len() * h);
                         for &r in rs {
@@ -1755,6 +1756,15 @@ impl ExpertPool {
             slots[i] = Some(y);
         }
         let outputs: Vec<Vec<f32>> = slots.into_iter().map(|y| y.expect("every expert ran")).collect();
+        for (i, (e, _)) in active.iter().enumerate() {
+            if send[i] && !self.is_hot(layer, *e) {
+                execs[i].evict();
+            }
+        }
+        if split_dev.is_some() {
+            self.observe_miss_split(layer, bt, started.elapsed());
+        }
+        self.release_transient(layer);
         let mut out = vec![0f32; bt * h];
         for ((_, (rows, weights)), y) in active.iter().zip(&outputs) {
             for (i, &r) in rows.iter().enumerate() {
@@ -2034,19 +2044,27 @@ impl ExpertPool {
         order.truncate(k);
         let mut used = 0u64;
         let mut staged = 0;
+        let mut newly = Vec::new();
         for &e in &order {
             let x = self.get(layer, e);
             if x.is_staged() {
                 continue;
             }
-            let b = x.resident_bytes().max(1);
+            let b = x.stage_bytes().max(1);
             if used + b > budget_bytes && staged > 0 {
                 break;
             }
             x.stage(device);
+            newly.push(e);
             used += b;
             staged += 1;
         }
+        self.transient
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(layer)
+            .or_default()
+            .extend(newly);
         self.predicted
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2057,6 +2075,12 @@ impl ExpertPool {
     /// Score `layer`'s last prediction against the experts that actually
     /// ran; turns prefetch off when it has stopped paying.
     pub fn score_prediction(&self, layer: usize, routing: &Routing) {
+        self.score_ran(layer, &|e| routing.per_expert.get(e).is_some_and(|(r, _)| !r.is_empty()));
+    }
+
+    /// [`Self::score_prediction`] over any notion of "ran": `ran(e)` says
+    /// whether unit `e` of `layer` was used.
+    pub fn score_ran(&self, layer: usize, ran: &dyn Fn(usize) -> bool) {
         let Some(pred) = self
             .predicted
             .lock()
@@ -2065,10 +2089,7 @@ impl ExpertPool {
         else {
             return;
         };
-        let hits = pred
-            .iter()
-            .filter(|&&e| routing.per_expert.get(e).is_some_and(|(r, _)| !r.is_empty()))
-            .count() as u64;
+        let hits = pred.iter().filter(|&&e| ran(e)).count() as u64;
         let h = self.predict_score[0].fetch_add(hits, std::sync::atomic::Ordering::Relaxed) + hits;
         let n = self.predict_score[1].fetch_add(pred.len() as u64, std::sync::atomic::Ordering::Relaxed)
             + pred.len() as u64;
@@ -2088,13 +2109,19 @@ impl ExpertPool {
     /// so the next load seeds placement from it. Returns the merged vector.
     #[must_use]
     pub fn persist_hotness(&self, id: &str) -> Vec<u64> {
+        Self::persist_hits(id, &self.take_hits())
+    }
+
+    /// Merge `fresh` hits into what is persisted under `id`; returns the
+    /// merged vector.
+    #[must_use]
+    pub fn persist_hits(id: &str, fresh: &[u64]) -> Vec<u64> {
         let key = format!("hotness-{id}");
-        let fresh = self.take_hits();
         let mut saved: Vec<u64> = crate::persist::read(&key)
             .and_then(|j| serde_json::from_str(&j).ok())
             .filter(|v: &Vec<u64>| v.len() == fresh.len())
             .unwrap_or_else(|| vec![0; fresh.len()]);
-        saved.iter_mut().zip(&fresh).for_each(|(s, f)| *s = s.saturating_add(*f));
+        saved.iter_mut().zip(fresh).for_each(|(s, f)| *s = s.saturating_add(*f));
         if let Ok(j) = serde_json::to_string(&saved) {
             crate::persist::write(&key, &j);
         }
@@ -2111,6 +2138,144 @@ impl ExpertPool {
     }
 }
 
+impl ExpertPool {
+    /// Does any executor stage (see [`ExpertExec::stageable`])?
+    #[must_use]
+    pub fn stageable(&self) -> bool {
+        (0..self.num_layers()).any(|l| (0..self.row_len(l)).any(|e| self.get(l, e).stageable()))
+    }
+
+    /// Bytes one lookahead may stage.
+    #[must_use]
+    pub fn prefetch_budget(&self) -> u64 {
+        self.prefetch_budget.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Bound what one lookahead stages (`u64::MAX`: only its `k`).
+    pub fn set_prefetch_budget(&self, bytes: u64) {
+        self.prefetch_budget.store(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Partitioned dense FFN lookahead: `layer + 1`'s clusters scored by
+    /// their `gate_energy` on the current hidden state `xt` (summed over
+    /// rows), the best staged onto `device` within the prefetch budget —
+    /// so their transfers overlap this layer. No-op unless prefetch is on.
+    /// Returns how many were staged.
+    ///
+    /// # Panics
+    /// The hidden state fails to read back as f32.
+    pub fn lookahead_dense(&self, layer: usize, xt: &Tensor<2>, device: &Device) -> usize {
+        let next = layer + 1;
+        if !self.prefetching() || next >= self.num_layers() || self.row_len(next) == 0 {
+            return 0;
+        }
+        let [bt, h] = xt.dims();
+        let host: Vec<f32> = xt
+            .clone()
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .expect("lookahead input read back");
+        let scores: Vec<f32> = (0..self.row_len(next))
+            .map(|e| self.get(next, e).gate_energy(&host, bt, h).iter().sum())
+            .collect();
+        self.predict_and_stage(next, &scores, scores.len(), self.prefetch_budget(), device)
+    }
+
+    /// Evict what a prediction staged for `layer` (now that it ran), except
+    /// units placement made hot.
+    fn release_transient(&self, layer: usize) {
+        let staged = self
+            .transient
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&layer);
+        for e in staged.into_iter().flatten() {
+            if !self.is_hot(layer, e) {
+                self.get(layer, e).evict();
+            }
+        }
+    }
+
+    /// Turn the miss split on (`Some(device)`: where the sent share runs)
+    /// or off. Resets the per-layer controllers.
+    pub fn set_miss_split(&self, device: Option<Device>) {
+        *self
+            .miss_device
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = device;
+        self.miss_ctl
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    fn miss_device(&self) -> Option<Device> {
+        self.miss_device
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The share of `layer`'s non-resident experts the miss split sends to
+    /// the device right now, in `[0, 1]`.
+    #[must_use]
+    pub fn miss_fraction(&self, layer: usize) -> f32 {
+        let per_mille = self
+            .miss_ctl
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&layer)
+            .map_or(0, crate::adapt::Controller::budget);
+        (f64_from_u64(per_mille) / MISS_SCALE as f64) as f32
+    }
+
+    /// Feed one timed layer (`rows` token rows in `took`) to `layer`'s
+    /// AIMD controller: the share grows while throughput improves, falls
+    /// back to the best share when it regresses.
+    pub fn observe_miss_split(&self, layer: usize, rows: usize, took: std::time::Duration) {
+        let secs = took.as_secs_f64().max(1e-9);
+        let mut ctl = self
+            .miss_ctl
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let c = ctl
+            .entry(layer)
+            .or_insert_with(|| crate::adapt::Controller::new(miss_policy(), 0));
+        let _ = c.observe(
+            &crate::adapt::Sample {
+                tokens_per_sec: f64_from_usize(rows) / secs,
+                device_alloc_failed: false,
+                host_available_bytes: None,
+                device_bytes_in_use: c.budget(),
+            },
+            std::time::Instant::now(),
+        );
+    }
+}
+
+/// Fixed-point scale of the miss-split share (the controller's "bytes").
+const MISS_SCALE: u64 = 1000;
+
+/// The miss split's AIMD policy: share in per-mille, 10 % steps up, halve
+/// on regression, judged every layer call (the timing is per layer).
+fn miss_policy() -> crate::adapt::Policy {
+    crate::adapt::Policy {
+        floor_bytes: 0,
+        ceiling_bytes: MISS_SCALE,
+        grow_step_bytes: MISS_SCALE / 10,
+        shrink_factor: 0.5,
+        dwell: std::time::Duration::ZERO,
+        deadband: 0.05,
+    }
+}
+
+/// How many of `misses` a share `frac` sends.
+fn miss_count(misses: usize, frac: f32) -> usize {
+    let n = (f64_from_usize(misses) * f64::from(frac.clamp(0.0, 1.0))).round();
+    (n as usize).min(misses)
+}
+
 /// Minimum predicted speed-up before a re-tier moves anything.
 pub const RETIER_MIN_GAIN: f64 = 1.5;
 
@@ -2118,6 +2283,7 @@ pub const RETIER_MIN_GAIN: f64 = 1.5;
 mod tests {
     use super::*;
     use burn::tensor::TensorData;
+    use mummu_num::f32_from_usize;
 
     type Dev = burn::tensor::Device;
 
@@ -2879,6 +3045,217 @@ mod tests {
         }
         .init(&device);
     }
+    /// Float experts through the one linear path compute exactly the math
+    /// the hand-written matmuls did: bit-identical.
+    #[test]
+    fn float_experts_through_the_linear_path_are_unchanged() {
+        let device = crate::backend::cpu_device();
+        let dense = moe(&device);
+        let x = input(5, 4.0, &device);
+        let [b, t, h] = x.dims();
+        let xt = x.reshape([b * t, h]);
+        for e in 0..EXPERTS {
+            let w = |bank: &Param<Tensor<3>>| {
+                let [_, out, inp] = bank.val().dims();
+                bank.val().narrow(0, e, 1).reshape([out, inp]).swap_dims(0, 1)
+            };
+            let ew = ExpertWeights {
+                gate: Param::from_tensor(w(&dense.experts.gate)),
+                up: Param::from_tensor(w(&dense.experts.up)),
+                down: Param::from_tensor(w(&dense.experts.down)),
+            };
+            let manual = activation::silu(xt.clone().matmul(ew.gate.val()))
+                .mul(xt.clone().matmul(ew.up.val()))
+                .matmul(ew.down.val());
+            assert_eq!(vec2(ew.swiglu(xt.clone())), vec2(manual), "expert {e}");
+        }
+        // The fused bank's batched path: unchanged too.
+        let bank = super::super::linear::project_bank(
+            xt.clone().reshape([1, b * t, h]),
+            dense.experts.gate.val(),
+        );
+        let manual = xt.reshape([1, b * t, h]).matmul(dense.experts.gate.val().swap_dims(1, 2));
+        let flat = |t: Tensor<3>| t.into_data().convert::<f32>().try_to_vec::<f32>().unwrap();
+        assert_eq!(flat(bank), flat(manual));
+    }
+
+    /// Q4 experts through the one linear path (packed GEMV at decode, the
+    /// packed GEMM / native path at prefill) give an acceptable output —
+    /// judged by quality (`auto::Output`), not closeness to the float run.
+    #[test]
+    fn quantized_experts_through_the_linear_path_match_the_old_path() {
+        use crate::quant::{QuantPolicy, quantize_weight};
+        let device = crate::backend::cpu_device();
+        let (h, inter, n_exp, vocab) = (64usize, 64usize, 4usize, 32usize);
+        let det = |n: usize, seed: f32| -> Vec<f32> {
+            // Pseudo-random (an LCG), so projections do not cancel the way
+            // a smooth sinusoid does and Q4 noise is judged on real signal.
+            let mut s = 0x9E37_79B9u32 ^ seed.to_bits();
+            (0..n)
+                .map(|_| {
+                    s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (f32_from_usize((s >> 8) as usize) / 16_777_216.0 - 0.5) * 0.6
+                })
+                .collect()
+        };
+        let t2 = |d: Vec<f32>, dims: [usize; 2]| Tensor::<2>::from_data(TensorData::new(d, dims), &device);
+        let float: Vec<ExpertWeights> = (0..n_exp)
+            .map(|e| {
+                let s = f32_from_usize(e) * 3.1;
+                ExpertWeights {
+                    gate: Param::from_tensor(t2(det(h * inter, s + 0.1), [h, inter])),
+                    up: Param::from_tensor(t2(det(h * inter, s + 1.3), [h, inter])),
+                    down: Param::from_tensor(t2(det(inter * h, s + 2.7), [inter, h])),
+                }
+            })
+            .collect();
+        let q = |p: &Param<Tensor<2>>| Param::from_tensor(quantize_weight(QuantPolicy::Q4, p.val()));
+        let quant: Vec<ExpertWeights> = float
+            .iter()
+            .map(|w| ExpertWeights { gate: q(&w.gate), up: q(&w.up), down: q(&w.down) })
+            .collect();
+        let router = crate::nn::linear_from(t2(det(h * n_exp, 5.0), [h, n_exp]), None);
+        let head = t2(det(h * vocab, 9.0), [h, vocab]);
+        let a = SparseMoePerExpert { gate: router.clone(), experts: float };
+        let bq = SparseMoePerExpert { gate: router, experts: quant };
+        let logits = |m: &SparseMoePerExpert, rows: usize| -> Vec<f32> {
+            let mut out = Vec::new();
+            // Decode-shape rows (GEMV) and one prefill batch (GEMM).
+            for (r, n) in [(0usize, 1usize), (1, rows - 1)] {
+                let x = t2(det(n * h, 11.0 + f32_from_usize(r)), [n, h]).reshape([1, n, h]);
+                let y = m.forward(x, 2, false).reshape([n, h]);
+                out.extend(vec2(y.matmul(head.clone())));
+            }
+            out
+        };
+        // Q4 against float on this synthetic bank (uniform weights, no
+        // trained structure) is reported, not gated: the output-quality bar
+        // is for real checkpoints. What is gated is that the one linear path
+        // computes what the old quantized path (dequantize, then matmul)
+        // did — so a checkpoint's quality is what it was before the move.
+        let top1 = crate::auto::Output::Logits { rows: logits(&bq, 50), vocab }
+            .distance(&crate::auto::Output::Logits { rows: logits(&a, 50), vocab });
+        let x = t2(det(50 * h, 11.0), [50, h]);
+        let routing = bq.route(x.clone(), 2, false);
+        let deq = SparseMoePerExpert {
+            gate: bq.gate.clone(),
+            experts: bq
+                .experts
+                .iter()
+                .map(|w| {
+                    let d = |p: &Param<Tensor<2>>| Param::from_tensor(p.val().dequantize());
+                    ExpertWeights { gate: d(&w.gate), up: d(&w.up), down: d(&w.down) }
+                })
+                .collect(),
+        };
+        let emb = |m: &SparseMoePerExpert, x: &Tensor<2>| crate::auto::Output::Embeddings {
+            rows: vec2(m.run_local(x, &routing)),
+            dim: h,
+        };
+        let vs_float = emb(&bq, &x).distance(&emb(&a, &x));
+        let vs_old = emb(&bq, &x).distance(&emb(&deq, &x));
+        eprintln!("q4 experts: top-1 distance {top1:.2}, cosine distance vs float {vs_float:.2}, vs dequantized path {vs_old:.4}");
+        // Prefill rows take the host packed GEMM, which rounds activations
+        // to i8 (measured cosine ~0.997 to the dequantized path here): a
+        // change accepted by the output bar, not bit-equality.
+        assert!(vs_old <= 1.0, "linear path is not acceptable against the dequantized path: {vs_old}");
+        // Single decode rows take the packed GEMV: same answer.
+        let one = x.clone().narrow(0, 0, 1);
+        let r1 = bq.route(one.clone(), 2, false);
+        let a1 = vec2(bq.run_local(&one, &r1));
+        let b1 = vec2(deq.run_local(&one, &r1));
+        let scale = b1.iter().fold(1e-6f32, |m, v| m.max(v.abs()));
+        assert!(a1.iter().zip(&b1).all(|(p, q)| (p - q).abs() <= 1e-3 * scale), "{a1:?} vs {b1:?}");
+    }
+
+    /// A one-layer pool of host-backed [`StagedExpert`]s over `moe`'s
+    /// experts (two layers when `layers == 2`), plus the per-expert module.
+    fn staged_pool(device: &Dev, layers: usize) -> (ExpertPool, SparseMoePerExpert) {
+        use crate::tier::{Precision, Tier};
+        use std::sync::Arc;
+        let dense = moe(device);
+        let split = |e: usize| -> ExpertWeights {
+            let slice = |bank: &Param<Tensor<3>>| -> Tensor<2> {
+                let [_, out, inp] = bank.val().dims();
+                bank.val().narrow(0, e, 1).reshape([out, inp]).swap_dims(0, 1)
+            };
+            ExpertWeights {
+                gate: Param::from_tensor(slice(&dense.experts.gate)),
+                up: Param::from_tensor(slice(&dense.experts.up)),
+                down: Param::from_tensor(slice(&dense.experts.down)),
+            }
+        };
+        let tier = Tier { device: 0, precision: Precision::F32 };
+        let rows: Vec<Vec<Arc<dyn ExpertExec>>> = (0..layers)
+            .map(|_| {
+                (0..EXPERTS)
+                    .map(|e| Arc::new(StagedExpert::new(split(e), device.clone(), tier, 10)) as Arc<dyn ExpertExec>)
+                    .collect()
+            })
+            .collect();
+        let local = SparseMoePerExpert { gate: dense.gate.clone(), experts: (0..EXPERTS).map(split).collect() };
+        (ExpertPool::new(rows), local)
+    }
+
+    #[test]
+    fn miss_split_never_changes_the_result_and_the_controller_moves() {
+        let device = crate::backend::cpu_device();
+        let (pool, local) = staged_pool(&device, 1);
+        assert!(pool.stageable());
+        let x = input(5, 7.0, &device);
+        let want = vec2(local.forward(x.clone(), TOP_K, true).reshape([5, HIDDEN]));
+        pool.set_miss_split(Some(device.clone()));
+        assert_eq!(pool.miss_fraction(0), 0.0);
+        for _ in 0..4 {
+            let got = vec2(local.forward_pooled(x.clone(), TOP_K, true, &pool, 0).reshape([5, HIDDEN]));
+            for (a, b) in want.iter().zip(&got) {
+                assert!((a - b).abs() < 1e-5, "{a} vs {b}");
+            }
+        }
+        // The first observation always counts as an improvement: grown.
+        assert!(pool.miss_fraction(0) > 0.0);
+        // Sent experts went back after the layer (none are hot).
+        assert_eq!(pool.staged_bytes(), 0);
+        assert_eq!(miss_count(7, 0.3), 2);
+        assert_eq!(miss_count(3, 1.5), 3);
+        pool.set_miss_split(None);
+        assert_eq!(pool.miss_fraction(0), 0.0);
+    }
+
+    #[test]
+    fn olmoe_style_lookahead_stages_then_releases() {
+        let device = crate::backend::cpu_device();
+        let (pool, local) = staged_pool(&device, 2);
+        pool.set_prefetch(true);
+        let x = input(1, 3.0, &device);
+        let want = vec2(local.forward(x.clone(), TOP_K, false).reshape([1, HIDDEN]));
+        let got = local.forward_pooled_lookahead(x, TOP_K, false, &pool, 0, Some(&local), u64::MAX);
+        assert_eq!(want, vec2(got.reshape([1, HIDDEN])));
+        // Layer 1's predicted experts are staged, ahead of its run.
+        assert_eq!(pool.staged_bytes(), 10 * TOP_K as u64);
+        let x = input(1, 3.0, &device);
+        let _ = local.forward_pooled_lookahead(x, TOP_K, false, &pool, 1, None, u64::MAX);
+        assert_eq!(pool.staged_bytes(), 0, "released after layer 1 ran");
+        assert_eq!(pool.prediction_score().1, TOP_K as u64);
+    }
+
+    #[test]
+    fn dense_lookahead_ranks_by_next_gate_energy() {
+        let device = crate::backend::cpu_device();
+        let (pool, _) = staged_pool(&device, 2);
+        let (_, xt) = router_pool(&device);
+        assert_eq!(pool.lookahead_dense(0, &xt, &device), 0, "off by default");
+        pool.set_prefetch(true);
+        pool.set_prefetch_budget(20);
+        assert_eq!(pool.lookahead_dense(0, &xt, &device), 2, "the budget bounds it");
+        assert_eq!(pool.lookahead_dense(1, &xt, &device), 0, "no layer after the last");
+        let out = pool.run_dense(1, xt, None);
+        assert!(out.is_some());
+        assert_eq!(pool.staged_bytes(), 0);
+        let (hit, predicted) = pool.prediction_score();
+        assert!(predicted > 0 && hit == predicted, "dense: every cluster runs");
+    }
+
     fn router_pool(device: &Dev) -> (ExpertPool, Tensor<2>) {
         use crate::tier::{Precision, Tier};
         use std::sync::Arc;
