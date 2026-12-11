@@ -28,6 +28,8 @@ use rayon::prelude::*;
 const LANE: usize = 32;
 /// Output tile: `TILE` time steps × `TILE` output channels.
 const TILE: usize = 4;
+/// Output channels are padded to a multiple of this (the `smmla` tile width).
+const OPAD: usize = 8;
 /// Time steps per parallel work item.
 const CHUNK: usize = 64;
 
@@ -41,6 +43,9 @@ pub struct QConv1d {
     pad: usize,
     /// `[k][co_padded][cip]`
     w: Vec<i8>,
+    /// `smmla` layout: `[k][co_padded / 2][cip / 8][2 rows × 8 bytes]`.
+    #[cfg(target_arch = "aarch64")]
+    wp: Vec<i8>,
     w_scale: Vec<f32>,
     bias: Vec<f32>,
 }
@@ -77,7 +82,7 @@ impl QConv1d {
     ) -> Self {
         assert_eq!(w.len(), co * ci * k, "weight shape");
         let cip = round_up(ci, LANE);
-        let cop = round_up(co, TILE);
+        let cop = round_up(co, OPAD);
         let mut wq = vec![0i8; k * cop * cip];
         let mut w_scale = vec![0.0f32; cop];
         for o in 0..co {
@@ -93,7 +98,23 @@ impl QConv1d {
                 }
             }
         }
-        let bias = bias.map_or_else(|| vec![0.0; co], <[f32]>::to_vec);
+        let mut bias = bias.map_or_else(|| vec![0.0; co], <[f32]>::to_vec);
+        bias.resize(cop, 0.0);
+        #[cfg(target_arch = "aarch64")]
+        let wp = {
+            let blocks = cip / 8;
+            let mut wp = vec![0i8; wq.len()];
+            for j in 0..k {
+                for o in 0..cop {
+                    for b in 0..blocks {
+                        let src = (j * cop + o) * cip + b * 8;
+                        let dst = ((j * (cop / 2) + o / 2) * blocks + b) * 16 + (o % 2) * 8;
+                        wp[dst..dst + 8].copy_from_slice(&wq[src..src + 8]);
+                    }
+                }
+            }
+            wp
+        };
         Self {
             co,
             ci,
@@ -101,6 +122,8 @@ impl QConv1d {
             k,
             dil,
             pad,
+            #[cfg(target_arch = "aarch64")]
+            wp,
             w: wq,
             w_scale,
             bias,
@@ -115,100 +138,180 @@ impl QConv1d {
     /// `x`: `[ci, t]` row-major → `[co, out_len(t)]`.
     pub fn forward(&self, x: &[f32], t: usize) -> Vec<f32> {
         assert_eq!(x.len(), self.ci * t, "input shape");
+        let ci = self.ci;
+        let (xq, xs) = self.quantise_tm(t, |step, row| {
+            for (c, v) in row.iter_mut().enumerate().take(ci) {
+                *v = x[c * t + step];
+            }
+        });
+        let n = self.out_len(t);
+        let cop = self.co_padded();
+        let yt = self.conv_tm(&xq, &xs, t);
+        let mut y = vec![0.0f32; self.co * n];
+        y.par_chunks_mut(n).enumerate().for_each(|(o, row)| {
+            for (i, v) in row.iter_mut().enumerate() {
+                *v = yt[i * cop + o];
+            }
+        });
+        y
+    }
+
+    /// Input channels.
+    #[must_use]
+    pub const fn ci(&self) -> usize {
+        self.ci
+    }
+
+    /// Output channels.
+    #[must_use]
+    pub const fn co(&self) -> usize {
+        self.co
+    }
+
+    /// Output row stride of [`Self::conv_tm`]: `co` rounded up to 8.
+    #[must_use]
+    pub const fn co_padded(&self) -> usize {
+        round_up(self.co, OPAD)
+    }
+
+    /// Quantise a time-major input for [`Self::conv_tm`]. `fill(step, row)`
+    /// writes the `ci` f32 inputs of time step `step` into `row`; steps run in
+    /// parallel. Returns the padded int8 rows and their scales.
+    pub fn quantise_tm<F>(&self, t: usize, fill: F) -> (Vec<i8>, Vec<f32>)
+    where
+        F: Fn(usize, &mut [f32]) + Sync,
+    {
         let (ci, cip, pad) = (self.ci, self.cip, self.pad);
         let rows = t + 2 * pad;
-        // Quantise time-major: row r holds input step r - pad (zeros outside).
+        // Row r holds input step r - pad (zeros outside).
         let mut xq = vec![0i8; rows * cip];
         let mut xs = vec![0.0f32; rows];
         xq.par_chunks_mut(cip * CHUNK)
             .zip(xs.par_chunks_mut(CHUNK))
             .enumerate()
             .for_each(|(b, (q, s))| {
+                let mut buf = vec![0.0f32; ci];
                 for (i, (qr, sr)) in q.chunks_mut(cip).zip(s.iter_mut()).enumerate() {
                     let r = b * CHUNK + i;
                     if r < pad || r >= pad + t {
                         continue;
                     }
-                    let step = r - pad;
-                    *sr = quant_row((0..ci).map(|c| x[c * t + step]), &mut qr[..ci]);
+                    fill(r - pad, &mut buf);
+                    *sr = quant_row(buf.iter().copied(), &mut qr[..ci]);
                 }
             });
+        (xq, xs)
+    }
 
+    /// The convolution over [`Self::quantise_tm`]'s output: time-major
+    /// `[out_len(t)][co_padded]`, bias and weight scales applied (padding
+    /// columns are zero).
+    #[must_use]
+    pub fn conv_tm(&self, xq: &[i8], xs: &[f32], t: usize) -> Vec<f32> {
+        let cip = self.cip;
+        assert_eq!(xq.len(), (t + 2 * self.pad) * cip, "quantised shape");
         let n = self.out_len(t);
-        let cop = round_up(self.co, TILE);
-        // Time-major output, transposed to `[co, n]` at the end.
+        let cop = self.co_padded();
         let mut yt = vec![0.0f32; n * cop];
-        let dot = pick_kernel();
+        let kernel = pick_kernel();
         yt.par_chunks_mut(cop * CHUNK)
             .enumerate()
             .for_each(|(b, out)| {
                 let t0 = b * CHUNK;
                 let steps = out.len() / cop;
-                let mut ts = 0;
-                while ts < steps {
-                    let tn = TILE.min(steps - ts);
-                    for j in 0..self.k {
-                        let base = t0 + ts + j * self.dil;
-                        let mut xr: [&[i8]; TILE] = [&[]; TILE];
-                        let mut sc = [0.0f32; TILE];
-                        for u in 0..TILE {
-                            // Rows past the end repeat the last valid one; their
-                            // results are discarded.
-                            let r = base + u.min(tn - 1);
-                            xr[u] = &xq[r * cip..(r + 1) * cip];
-                            sc[u] = xs[r];
-                        }
-                        let wk = &self.w[j * cop * cip..(j + 1) * cop * cip];
-                        for o in (0..cop).step_by(TILE) {
-                            let wr: [&[i8]; TILE] =
-                                std::array::from_fn(|v| &wk[(o + v) * cip..(o + v + 1) * cip]);
-                            let d = dot(&wr, &xr);
-                            for u in 0..tn {
-                                let row = &mut out[(ts + u) * cop + o..(ts + u) * cop + o + TILE];
-                                for v in 0..TILE {
-                                    row[v] += sc[u] * d[u][v] as f32;
+                match kernel {
+                    #[cfg(target_arch = "aarch64")]
+                    Kernel::Mmla => {
+                        let mut ts = 0;
+                        while ts < steps {
+                            let tn = 8.min(steps - ts);
+                            for o in (0..cop).step_by(8) {
+                                // SAFETY: dispatched only with FEAT_I8MM; the
+                                // indices stay inside `xq`, `xs`, `wp`, `out`.
+                                unsafe {
+                                    neon::block_mmla(self, xq, xs, t0 + ts, tn, o, &mut out[ts * cop..]);
                                 }
                             }
+                            ts += tn;
                         }
                     }
-                    ts += tn;
+                    Kernel::Dot4(dot) => self.chunk_dot4(dot, xq, xs, t0, steps, out),
+                }
+                for row in out.chunks_mut(cop) {
+                    for ((v, s), bias) in row.iter_mut().zip(&self.w_scale).zip(&self.bias) {
+                        *v = bias + s * *v;
+                    }
                 }
             });
+        yt
+    }
 
-        let mut y = vec![0.0f32; self.co * n];
-        y.par_chunks_mut(n).enumerate().for_each(|(o, row)| {
-            let (s, b) = (self.w_scale[o], self.bias[o]);
-            for (i, v) in row.iter_mut().enumerate() {
-                *v = b + s * yt[i * cop + o];
+    fn chunk_dot4(&self, dot: Dot4, xq: &[i8], xs: &[f32], t0: usize, steps: usize, out: &mut [f32]) {
+        let (cip, cop) = (self.cip, self.co_padded());
+        let mut ts = 0;
+        while ts < steps {
+            let tn = TILE.min(steps - ts);
+            for j in 0..self.k {
+                let base = t0 + ts + j * self.dil;
+                let mut xr: [&[i8]; TILE] = [&[]; TILE];
+                let mut sc = [0.0f32; TILE];
+                for u in 0..TILE {
+                    // Rows past the end repeat the last valid one; their
+                    // results are discarded.
+                    let r = base + u.min(tn - 1);
+                    xr[u] = &xq[r * cip..(r + 1) * cip];
+                    sc[u] = xs[r];
+                }
+                let wk = &self.w[j * cop * cip..(j + 1) * cop * cip];
+                for o in (0..cop).step_by(TILE) {
+                    let wr: [&[i8]; TILE] =
+                        std::array::from_fn(|v| &wk[(o + v) * cip..(o + v + 1) * cip]);
+                    let d = dot(&wr, &xr);
+                    for u in 0..tn {
+                        let row = &mut out[(ts + u) * cop + o..(ts + u) * cop + o + TILE];
+                        for v in 0..TILE {
+                            row[v] += sc[u] * d[u][v] as f32;
+                        }
+                    }
+                }
             }
-        });
-        y
+            ts += tn;
+        }
     }
 }
 
 /// `d[u][v] = dot(x[u], w[v])` over equal-length rows (multiples of 16).
 type Dot4 = fn(&[&[i8]; TILE], &[&[i8]; TILE]) -> [[i32; TILE]; TILE];
 
-fn pick_kernel() -> Dot4 {
+#[derive(Clone, Copy)]
+enum Kernel {
+    /// 8×8 `smmla` block over all taps (aarch64 `FEAT_I8MM`).
+    #[cfg(target_arch = "aarch64")]
+    Mmla,
+    /// 4×4 dot tiles, one call per tap.
+    Dot4(Dot4),
+}
+
+fn pick_kernel() -> Kernel {
     #[cfg(target_arch = "aarch64")]
     {
         // `MUMMU_NO_I8MM=1` forces the `sdot` kernel (A/B and fallback check).
         if std::arch::is_aarch64_feature_detected!("i8mm")
             && std::env::var_os("MUMMU_NO_I8MM").is_none()
         {
-            return |w, x| unsafe { neon::dot4_mmla(w, x) };
+            return Kernel::Mmla;
         }
         if std::arch::is_aarch64_feature_detected!("dotprod") {
-            return |w, x| unsafe { neon::dot4(w, x) };
+            return Kernel::Dot4(|w, x| unsafe { neon::dot4(w, x) });
         }
     }
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx512vnni")
         && std::arch::is_x86_feature_detected!("avx512vl")
     {
-        return |w, x| unsafe { vnni::dot4(w, x) };
+        return Kernel::Dot4(|w, x| unsafe { vnni::dot4(w, x) });
     }
-    dot4_portable
+    Kernel::Dot4(dot4_portable)
 }
 
 fn dot4_portable(w: &[&[i8]; TILE], x: &[&[i8]; TILE]) -> [[i32; TILE]; TILE] {
@@ -279,10 +382,10 @@ mod vnni {
 
 #[cfg(target_arch = "aarch64")]
 mod neon {
-    use super::TILE;
+    use super::{QConv1d, TILE};
     use std::arch::aarch64::{
-        int8x16_t, int32x4_t, vaddvq_s32, vcombine_s8, vdupq_n_s32, vgetq_lane_s32, vld1_s8,
-        vld1q_s8,
+        int8x16_t, int32x4_t, vaddvq_s32, vcombine_s8, vcvtq_f32_s32, vdupq_n_f32, vdupq_n_s32,
+        vfmaq_f32, vgetq_lane_s32, vld1_s8, vld1q_f32, vld1q_s8, vst1q_f32,
     };
 
     #[inline(always)]
@@ -302,49 +405,75 @@ mod neon {
         acc
     }
 
-    /// `smmla` 4×4 tile: each instruction multiplies a 2×8 block of `x` rows
-    /// by a 2×8 block of `w` rows into a 2×2 int32 block (32 MACs), so one
-    /// 8-byte column step is 4 instructions for 128 MACs.
+    /// 8 time steps × 8 output channels over every tap with `smmla`: per tap,
+    /// 16 int32 2×2 accumulators, then scaled by the rows' activation scales
+    /// into f32. Writes (not adds) `out[u * cop + o0 + v]` for `u < tn`.
     ///
     /// # Safety
-    /// Needs `FEAT_I8MM`; rows are equal length, multiples of 8.
+    /// Needs `FEAT_I8MM`; `s0 + 7 + (k - 1) * dil` may exceed the rows only
+    /// for `u >= tn`, which are clamped to the last valid row.
     #[target_feature(enable = "neon,i8mm")]
-    pub unsafe fn dot4_mmla(w: &[&[i8]; TILE], x: &[&[i8]; TILE]) -> [[i32; TILE]; TILE] {
-        let len = x[0].len();
-        // acc[p][q]: x pair p (rows 2p, 2p+1) × w pair q (rows 2q, 2q+1),
-        // lanes [x0·w0, x0·w1, x1·w0, x1·w1].
-        let mut acc = [[vdupq_n_s32(0); 2]; 2];
-        let mut i = 0;
-        while i < len {
-            // SAFETY: `i + 8 <= len` for every row.
-            unsafe {
-                let pair = |r: &[&[i8]; TILE], p: usize| {
-                    vcombine_s8(
-                        vld1_s8(r[2 * p].as_ptr().add(i)),
-                        vld1_s8(r[2 * p + 1].as_ptr().add(i)),
-                    )
-                };
-                let xp = [pair(x, 0), pair(x, 1)];
-                let wp = [pair(w, 0), pair(w, 1)];
-                for p in 0..2 {
-                    for q in 0..2 {
-                        acc[p][q] = smmla(acc[p][q], xp[p], wp[q]);
+    pub unsafe fn block_mmla(
+        q: &QConv1d,
+        xq: &[i8],
+        xs: &[f32],
+        s0: usize,
+        tn: usize,
+        o0: usize,
+        out: &mut [f32],
+    ) {
+        let (cip, cop) = (q.cip, q.co_padded());
+        let blocks = cip / 8;
+        let zero = vdupq_n_f32(0.0);
+        let mut f = [[zero; 4]; 4];
+        for j in 0..q.k {
+            let base = s0 + j * q.dil;
+            let rows: [*const i8; 8] =
+                std::array::from_fn(|u| xq[(base + u.min(tn - 1)) * cip..].as_ptr());
+            let sc: [f32; 8] = std::array::from_fn(|u| xs[base + u.min(tn - 1)]);
+            let wt = q.wp[((j * (cop / 2) + o0 / 2) * blocks) * 16..].as_ptr();
+            let mut acc = [[vdupq_n_s32(0); 4]; 4];
+            for b in 0..blocks {
+                // SAFETY: `b * 8 + 8 <= cip` within each row; the packed
+                // weights hold `blocks * 16` bytes per output pair.
+                unsafe {
+                    let xp: [int8x16_t; 4] = std::array::from_fn(|p| {
+                        vcombine_s8(
+                            vld1_s8(rows[2 * p].add(b * 8)),
+                            vld1_s8(rows[2 * p + 1].add(b * 8)),
+                        )
+                    });
+                    let wv: [int8x16_t; 4] =
+                        std::array::from_fn(|qq| vld1q_s8(wt.add((qq * blocks + b) * 16)));
+                    for p in 0..4 {
+                        for qq in 0..4 {
+                            acc[p][qq] = smmla(acc[p][qq], xp[p], wv[qq]);
+                        }
                     }
                 }
             }
-            i += 8;
-        }
-        let mut d = [[0i32; TILE]; TILE];
-        for p in 0..2 {
-            for q in 0..2 {
-                let a = acc[p][q];
-                d[2 * p][2 * q] = vgetq_lane_s32::<0>(a);
-                d[2 * p][2 * q + 1] = vgetq_lane_s32::<1>(a);
-                d[2 * p + 1][2 * q] = vgetq_lane_s32::<2>(a);
-                d[2 * p + 1][2 * q + 1] = vgetq_lane_s32::<3>(a);
+            for p in 0..4 {
+                let sv = [sc[2 * p], sc[2 * p], sc[2 * p + 1], sc[2 * p + 1]];
+                // SAFETY: 4 floats.
+                let sv = unsafe { vld1q_f32(sv.as_ptr()) };
+                for qq in 0..4 {
+                    f[p][qq] = vfmaq_f32(f[p][qq], vcvtq_f32_s32(acc[p][qq]), sv);
+                }
             }
         }
-        d
+        for p in 0..4 {
+            for qq in 0..4 {
+                let mut l = [0.0f32; 4];
+                // SAFETY: 4 floats.
+                unsafe { vst1q_f32(l.as_mut_ptr(), f[p][qq]) };
+                for (h, u) in [2 * p, 2 * p + 1].into_iter().enumerate() {
+                    if u < tn {
+                        out[u * cop + o0 + 2 * qq] = l[2 * h];
+                        out[u * cop + o0 + 2 * qq + 1] = l[2 * h + 1];
+                    }
+                }
+            }
+        }
     }
 
     #[inline(always)]
@@ -483,16 +612,37 @@ mod tests {
 
     #[cfg(target_arch = "aarch64")]
     #[test]
-    fn mmla_matches_portable() {
+    fn mmla_block_matches_dot4() {
         if !std::arch::is_aarch64_feature_detected!("i8mm") {
             eprintln!("no i8mm: skipped");
             return;
         }
-        let rows: Vec<Vec<i8>> = (0..8)
-            .map(|r| (0..48).map(|i| ((i * 53 + r * 29) % 255) as i8).collect())
-            .collect();
-        let w: [&[i8]; TILE] = std::array::from_fn(|v| rows[v].as_slice());
-        let x: [&[i8]; TILE] = std::array::from_fn(|u| rows[4 + u].as_slice());
-        assert_eq!(unsafe { neon::dot4_mmla(&w, &x) }, dot4_portable(&w, &x));
+        let mut seed = 0x9e37_79b9_u64;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
+        };
+        for &(co, ci, k, dil, t) in &[(8, 20, 3, 1, 37), (22, 64, 7, 3, 130), (16, 40, 11, 5, 9)] {
+            let pad = dil * (k - 1) / 2;
+            let x: Vec<f32> = (0..ci * t).map(|_| rnd()).collect();
+            let w: Vec<f32> = (0..co * ci * k).map(|_| rnd() * 0.1).collect();
+            let q = QConv1d::new(&w, None, co, ci, k, dil, pad);
+            let (xq, xs) = q.quantise_tm(t, |s, r| {
+                for c in 0..ci {
+                    r[c] = x[c * t + s];
+                }
+            });
+            let got = q.conv_tm(&xq, &xs, t);
+            let cop = q.co_padded();
+            let n = q.out_len(t);
+            let mut want = vec![0.0f32; n * cop];
+            q.chunk_dot4(dot4_portable, &xq, &xs, 0, n, &mut want);
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                let w = q.w_scale[i % cop] * w;
+                assert!((g - w).abs() <= 1e-4 * (1.0 + w.abs()), "co{co} k{k} at {i}: {g} vs {w}");
+            }
+        }
     }
 }
