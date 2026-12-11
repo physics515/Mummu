@@ -250,6 +250,7 @@ fn build_with_head(cfg: &Qwen3Config, device: &Device, untied_head: bool) -> Qwe
         bias: false,                         // Qwen3 dropped the q/k/v bias
         qk_norm_eps: Some(cfg.rms_norm_eps), // and added per-head q/k RMSNorm
         qk_norm_projection: false,
+        out_bias: false,
     };
     let mlp_cfg = SwiGluMlpConfig {
         hidden_size: cfg.hidden_size,

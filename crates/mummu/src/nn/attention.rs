@@ -101,6 +101,8 @@ pub struct GqaAttentionConfig {
     /// (LFM2/Qwen3), `true` = over the **whole projection** before the head
     /// split (`OLMoE` — its `q_norm`/`k_norm` span `num_heads * head_dim`).
     pub qk_norm_projection: bool,
+    /// Bias on `o_proj` (BERT/ALBERT encoders: true; the decoders: false).
+    pub out_bias: bool,
 }
 
 /// The head geometry one [`GqaAttention::forward`] call runs at: how many
@@ -166,7 +168,7 @@ impl GqaAttentionConfig {
                 .with_bias(self.bias)
                 .init(device),
             o_proj: LinearConfig::new(q_dim, self.hidden_size)
-                .with_bias(false)
+                .with_bias(self.out_bias)
                 .init(device),
             q_norm: self.qk_norm_eps.map(|eps| norm(eps, q_norm_dim)),
             k_norm: self.qk_norm_eps.map(|eps| norm(eps, k_norm_dim)),
@@ -270,27 +272,88 @@ impl GqaAttention {
         // unless the cache stores f16 (see [`kv_append`]).
         let values = repeat_kv(v_all, group).cast(ambient);
 
-        // f32 island: Qwen-class attention logits overflow f16 (max 65504)
-        // in the q·kᵀ scores, collapsing softmax to NaN — llama.cpp pins this
-        // same matmul to f32 precision for the same reason. Scores + mask +
-        // softmax run in f32, the probabilities (all in [0, 1]) return to the
-        // ambient dtype for the value matmul. Every cast is a no-op on f32
-        // backends.
-        let scale = 1.0 / f32_from_usize(hd).sqrt();
-        let mut scores = query
-            .cast(DType::F32)
-            .matmul(keys.cast(DType::F32).swap_dims(2, 3))
-            .mul_scalar(scale);
-        if let Some(mask) = mask {
-            scores = scores.add(mask.clone().cast(DType::F32));
-        }
-        let probs = activation::softmax(scores, 3).cast(ambient);
-        let ctx = probs
-            .matmul(values)
-            .swap_dims(1, 2)
-            .reshape([b, t, nh * hd]);
-        super::linear(&self.o_proj, ctx)
+        // Scores in the f32 island; see [`attend`].
+        let ctx = attend(query, keys, values, mask, ambient);
+        super::linear(&self.o_proj, ctx.swap_dims(1, 2).reshape([b, t, nh * hd]))
     }
+
+    /// Full bidirectional self-attention, no `RoPE` and no cache: the
+    /// BERT/ALBERT encoder layer (absolute positions live in the embeddings).
+    /// `mask` is an optional additive `[b|1, 1, 1|t, t]` (e.g. padding).
+    /// Same projections, q/k norms and f32 score island as [`Self::forward`].
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::forward`].
+    pub fn forward_bidirectional(
+        &self,
+        x: Tensor<3>,
+        shape: HeadShape,
+        mask: Option<&Tensor<4>>,
+    ) -> Tensor<3> {
+        let [b, t, _h] = x.dims();
+        let HeadShape {
+            num_heads: nh,
+            num_kv_heads: nkv,
+            head_dim: hd,
+        } = shape;
+        assert!(
+            nkv >= 1 && nh.is_multiple_of(nkv),
+            "GQA forward: num_heads ({nh}) must be a positive multiple of num_kv_heads ({nkv})"
+        );
+        let query = super::linear(&self.q_proj, x.clone());
+        let query = match &self.q_norm {
+            Some(norm) => qk_norm_forward(norm, query, nh, hd),
+            None => query.reshape([b, t, nh, hd]),
+        }
+        .swap_dims(1, 2);
+        let keys = super::linear(&self.k_proj, x.clone());
+        let keys = match &self.k_norm {
+            Some(norm) => qk_norm_forward(norm, keys, nkv, hd),
+            None => keys.reshape([b, t, nkv, hd]),
+        }
+        .swap_dims(1, 2);
+        let values = super::linear(&self.v_proj, x)
+            .reshape([b, t, nkv, hd])
+            .swap_dims(1, 2);
+        let ambient = query.dtype();
+        let group = nh / nkv;
+        let ctx = attend(
+            query,
+            repeat_kv(keys, group),
+            repeat_kv(values, group),
+            mask,
+            ambient,
+        );
+        super::linear(&self.o_proj, ctx.swap_dims(1, 2).reshape([b, t, nh * hd]))
+    }
+}
+
+/// `softmax(q·kᵀ/√hd + mask)·v` over `[b, nh, t, hd]` q and `[b, nh, s, hd]`
+/// k/v, returning `[b, nh, t, hd]`.
+///
+/// f32 island: Qwen-class attention logits overflow f16 (max 65504) in the
+/// q·kᵀ scores, collapsing softmax to NaN — llama.cpp pins this same matmul
+/// to f32 precision for the same reason. Scores + mask + softmax run in f32,
+/// the probabilities (all in [0, 1]) return to the `ambient` dtype for the
+/// value matmul. Every cast is a no-op on f32 backends.
+fn attend(
+    query: Tensor<4>,
+    keys: Tensor<4>,
+    values: Tensor<4>,
+    mask: Option<&Tensor<4>>,
+    ambient: DType,
+) -> Tensor<4> {
+    let hd = query.dims()[3];
+    let scale = 1.0 / f32_from_usize(hd).sqrt();
+    let mut scores = query
+        .cast(DType::F32)
+        .matmul(keys.cast(DType::F32).swap_dims(2, 3))
+        .mul_scalar(scale);
+    if let Some(mask) = mask {
+        scores = scores.add(mask.clone().cast(DType::F32));
+    }
+    activation::softmax(scores, 3).cast(ambient).matmul(values)
 }
 
 impl GqaAttention {
@@ -466,6 +529,7 @@ mod tests {
             bias: true,
             qk_norm_eps: qk_norm.then_some(1e-5),
             qk_norm_projection: projection,
+            out_bias: false,
         }
         .init(device)
     }
@@ -677,6 +741,7 @@ mod tests {
             bias: false,
             qk_norm_eps: None,
             qk_norm_projection: false,
+            out_bias: false,
         }
         .init(&device);
     }
