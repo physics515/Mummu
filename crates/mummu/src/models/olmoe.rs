@@ -617,7 +617,7 @@ impl CausalLm for LoadedOlmoe {
         }
         let x = self.model.norm.forward(x);
 
-        let last = x.narrow(1, t - 1, 1).reshape([1, cfg.hidden_size]);
+        let last = super::logit_rows(x, cfg.hidden_size);
         debug_assert!(
             self.model.lm_head.is_some() != cfg.tie_word_embeddings,
             "lm_head presence must match the config's tie flag"
@@ -634,6 +634,18 @@ impl CausalLm for LoadedOlmoe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Speculative decoding through the shared driver equals plain greedy
+    /// (routed MoE, batched verify rows).
+    #[test]
+    fn speculative_greedy_equals_plain_greedy() {
+        let device = crate::backend::cpu_device();
+        let cfg = toy_config_without_eos();
+        let m = LoadedOlmoe { model: build(&cfg, true, Experts::Fused, &device), config: cfg, tokenizer_config: None, pool: None };
+        let (drafted, kept) = crate::decode::spec_check::greedy_identical(&m, 40);
+        assert!(drafted > 0, "prompt lookup must have drafted");
+        eprintln!("olmoe toy: drafted {drafted}, kept {kept}");
+    }
     use crate::gguf::{GgmlType, GgufTensorInfo};
 
     /// A synthetic toy `MoE` config: 4 experts, top-2, MHA, untied head.

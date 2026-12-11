@@ -5,6 +5,7 @@
 use burn::tensor::{Device, Tensor};
 
 use crate::decode::{Generated, OnToken, SamplerOptions, argmax_id, generate_loop, top_k_ids};
+use crate::spec::SpecCache;
 
 pub mod kokoro;
 pub mod lfm2;
@@ -31,8 +32,9 @@ pub const MAX_WARM_UP_STEPS: usize = 256;
 /// (greedy, sampled, streamed, cancellable) comes for free from the shared
 /// driver.
 pub trait CausalLm {
-    /// Per-generation decode state (KV cache, conv state, …).
-    type Cache;
+    /// Per-generation decode state (KV cache, conv state, …). Rewindable
+    /// ([`SpecCache`]) so the shared driver can speculate over it.
+    type Cache: SpecCache;
 
     /// A fresh (empty) cache for one generation.
     fn new_cache(&self) -> Self::Cache;
@@ -67,6 +69,23 @@ pub trait CausalLm {
         let _ = self.forward(new_ids, past, cache, device);
     }
 
+    /// [`Self::forward`] with logits for **every** position of `new_ids`:
+    /// `[new_ids.len(), vocab]`, row `i` predicting the token after
+    /// `new_ids[i]`. What speculative decoding verifies a draft window with
+    /// in one pass. A model earns it by building its head input with
+    /// [`logit_rows`]; one that does not returns its usual `[1, vocab]`,
+    /// which the driver detects (and then stops speculating).
+    fn forward_rows(
+        &self,
+        new_ids: &[u32],
+        past: usize,
+        cache: &mut Self::Cache,
+        device: &Device,
+    ) -> Tensor<2> {
+        let _rows = AllRows::enter();
+        self.forward(new_ids, past, cache, device)
+    }
+
     /// Full decode: prefill once, then one token per step, stopping at EOS,
     /// `max_tokens`, or a `Break` from `on_token` (streaming + cooperative
     /// cancellation). Greedy (`temperature == 0`) keeps the argmax on-device.
@@ -79,22 +98,14 @@ pub trait CausalLm {
         on_token: impl FnMut(u32) -> std::ops::ControlFlow<()>,
     ) -> impl std::future::Future<Output = Result<Vec<u32>, String>> {
         async move {
-            let mut cache = self.new_cache();
-            generate_loop(
-                |ids, past, need_logits| {
-                    if need_logits {
-                        Some(self.forward(ids, past, &mut cache, device))
-                    } else {
-                        self.forward_advance(ids, past, &mut cache, device);
-                        None
-                    }
-                },
+            crate::decode::speculative_loop(
+                self,
                 prompt_ids,
                 max_tokens,
                 opts,
-                |id| self.is_eos(id),
+                device,
                 on_token,
-                None,
+                crate::spec::Mode::Auto,
             )
             .await
             .map(|g| g.ids)
@@ -234,6 +245,52 @@ pub trait CausalLm {
     }
 }
 
+thread_local! {
+    static ALL_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While alive, [`logit_rows`] on this thread keeps every position (see
+/// [`CausalLm::forward_rows`]). A forward is synchronous, so the scope never
+/// crosses an await.
+struct AllRows(bool);
+
+impl AllRows {
+    fn enter() -> Self {
+        Self(ALL_ROWS.with(|c| c.replace(true)))
+    }
+}
+
+impl Drop for AllRows {
+    fn drop(&mut self) {
+        let prev = self.0;
+        ALL_ROWS.with(|c| c.set(prev));
+    }
+}
+
+/// `(start, len)` of the positions of a `t`-token forward whose logits are
+/// wanted: `(t - 1, 1)` normally, `(0, t)` inside
+/// [`CausalLm::forward_rows`]. [`logit_rows`] for heads that are not a
+/// plain reshape.
+#[must_use]
+pub fn logit_span(t: usize) -> (usize, usize) {
+    if ALL_ROWS.with(std::cell::Cell::get) { (0, t) } else { (t - 1, 1) }
+}
+
+/// The head's input from the final hidden states `x` (`[1, t, hidden]`):
+/// the last position (`[1, hidden]`) for an ordinary forward, every
+/// position (`[t, hidden]`) inside [`CausalLm::forward_rows`]. Every model
+/// builds its head input through this, which is what lets the shared
+/// speculative driver verify a window on any of them.
+#[must_use]
+pub fn logit_rows<const D: usize>(x: Tensor<D>, hidden: usize) -> Tensor<2> {
+    let t = x.dims()[1];
+    if ALL_ROWS.with(std::cell::Cell::get) {
+        x.reshape([t, hidden])
+    } else {
+        x.narrow(1, t - 1, 1).reshape([1, hidden])
+    }
+}
+
 /// [`CausalLm::generate`] with an output grammar, saying why it stopped.
 ///
 /// A free function rather than a trait method on purpose: the returned
@@ -265,6 +322,21 @@ where
     // narrowing what can be decoded.
     M: CausalLm + Sync,
 {
+    // Unconstrained decoding speculates (exact: see `decode::speculative_loop`);
+    // a grammar vetoes per token, so it keeps the one-token loop.
+    let Some(constraint) = constraint else {
+        return crate::decode::speculative_loop(
+            model,
+            prompt_ids,
+            max_tokens,
+            opts,
+            device,
+            on_token,
+            crate::spec::Mode::Auto,
+        )
+        .await;
+    };
+    let constraint = Some(constraint);
     let mut cache = model.new_cache();
     generate_loop(
         |ids, past, need_logits| {

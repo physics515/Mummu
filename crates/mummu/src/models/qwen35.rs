@@ -1986,7 +1986,7 @@ impl LoadedQwen35 {
     /// The final norm and head over the last of `t` positions of `x` (the
     /// norm and head may live elsewhere than the last layer): logits
     /// `[1, vocab]`.
-    fn head_logits(&self, x: Tensor<3>, t: usize) -> Tensor<2> {
+    fn head_logits(&self, x: Tensor<3>, _t: usize) -> Tensor<2> {
         let cfg = &self.config;
         let head_device = self.model.norm.gamma.val().device();
         let x = if x.device() == head_device {
@@ -2000,7 +2000,7 @@ impl LoadedQwen35 {
         };
 
         // Last position only → logits [1, vocab].
-        let last = x.narrow(1, t - 1, 1).reshape([1, cfg.hidden_size]);
+        let last = super::logit_rows(x, cfg.hidden_size);
         // A folded head (or a tied head over the rotated table) reads the
         // transformed hidden state.
         let last = match &self.config.hadamard {
@@ -2690,6 +2690,17 @@ mod tests {
     use burn::tensor::Distribution;
 
     use super::*;
+
+    /// Speculative decoding through the shared driver equals plain greedy
+    /// (DeltaNet recurrent state: snapshot rollback).
+    #[test]
+    fn speculative_greedy_equals_plain_greedy() {
+        let m = toy_model();
+        crate::decode::spec_check::rollback_exact(&m);
+        let (drafted, kept) = crate::decode::spec_check::greedy_identical(&m, 40);
+        assert!(drafted > 0, "prompt lookup must have drafted");
+        eprintln!("qwen35 toy: drafted {drafted}, kept {kept}");
+    }
 
     /// A toy config exercising both layer kinds: layer 1 is full attention
     /// (`(1+1) % 2 == 0`), layers 0 and 2 are `DeltaNet`.

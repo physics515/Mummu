@@ -529,10 +529,9 @@ impl CausalLm for LoadedQwen3 {
         cache: &mut Self::Cache,
         device: &Device,
     ) -> Tensor<2> {
-        let t = new_ids.len();
         let cfg = &self.config;
         let x = trunk(&self.model, cfg, new_ids, past, cache, device);
-        let last = x.narrow(1, t - 1, 1).reshape([1, cfg.hidden_size]);
+        let last = super::logit_rows(x, cfg.hidden_size);
         debug_assert!(
             self.model.lm_head.is_some() != cfg.tie_word_embeddings,
             "lm_head presence must match the config's tie flag"

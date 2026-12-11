@@ -1095,13 +1095,17 @@ impl LoadedQwen4exp {
         let cfg = &self.config;
         let trace = trace_enabled();
         // Every op after the last block is per token: mix only the last one.
-        let last = res.narrow(1, t - 1, 1); // [1, 1, H·E]
+        let (start, n) = crate::models::logit_span(t);
+        let last = res.narrow(1, start, n); // [1, n, H·E]
         let (hn, _) = self.model.output_hc.mix(last);
         let hn = teacher::teach("result_norm", 0, hn);
         if trace {
             trace3("result_norm", &hn, 1);
         }
-        let logits = linear2(&self.model.lm_head, hn.reshape([1, cfg.hidden_size]));
+        let logits = linear2(&self.model.lm_head, hn.reshape([n, cfg.hidden_size]));
+        if n > 1 {
+            return logits; // a verify window: the traces below are per token
+        }
         if teacher::active() {
             let v = cfg.vocab_size;
             let _ = teacher::teach("result_output", 0, logits.clone().reshape([1, 1, v]));
@@ -1213,6 +1217,18 @@ impl CausalLm for LoadedQwen4exp {
 mod tests {
     use super::super::experts::{ExpertBank, LayerExperts};
     use super::*;
+
+    /// Speculative decoding through the shared driver equals plain greedy
+    /// (PLE conv + hash history: snapshot rollback).
+    #[test]
+    fn speculative_greedy_equals_plain_greedy() {
+        let m = toy_model();
+        // The toy's EOS ids (0, 1) can end the decode before a draft is
+        // possible; identity is what is asserted here.
+        crate::decode::spec_check::rollback_exact(&m);
+        let (drafted, kept) = crate::decode::spec_check::greedy_identical(&m, 40);
+        eprintln!("qwen4exp toy: drafted {drafted}, kept {kept}");
+    }
     use crate::gguf::GgmlType;
     use mummu_num::{f32_from_u64, f32_from_usize};
 
