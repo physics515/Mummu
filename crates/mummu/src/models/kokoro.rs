@@ -1247,6 +1247,19 @@ pub struct Speech {
 /// Context steps on each side of a [`Kokoro::synth_stream`] window.
 pub const STREAM_MARGIN: usize = 32;
 
+/// A sentence through everything before the vocoder ([`Kokoro::prepare`]):
+/// hand it to [`Kokoro::vocode`]. Lets a caller overlap the next sentence's
+/// front end with this one's vocoder.
+pub struct Prepared(Front);
+
+impl Prepared {
+    /// Frames per input token, pads included.
+    #[must_use]
+    pub fn durations(&self) -> &[u32] {
+        &self.0.durations
+    }
+}
+
 struct Front {
     x: Tensor<3>,
     f0: Vec<f32>,
@@ -1476,6 +1489,30 @@ impl Kokoro {
             vocoder: t2.elapsed().as_secs_f64(),
         };
         Ok((Speech { pcm, durations: f.durations }, tm))
+    }
+
+    /// The front end alone: ALBERT, durations, prosody, decoder.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::synth`].
+    pub fn prepare(&self, ids: &[u32], style: &[f32], speed: f32) -> Res<Prepared> {
+        self.front(ids, style, speed).map(Prepared)
+    }
+
+    /// The vocoder on a [`Self::prepare`]d sentence; with [`Self::prepare`]
+    /// equal to [`Self::synth`].
+    ///
+    /// # Errors
+    ///
+    /// A device readback fails.
+    pub fn vocode(&self, p: Prepared, noise_seed: Option<u64>) -> Res<Speech> {
+        let f = p.0;
+        let g = &self.decoder.generator;
+        let mut rng = noise_seed.map(Rng::new);
+        let har = g.source(&f.f0, rng.as_mut());
+        let pcm = readback(g.fwd(f.x, &f.s_dec, har))?;
+        Ok(Speech { pcm, durations: f.durations })
     }
 
     /// [`Self::synth`], handing PCM to `sink` as the vocoder produces it, so

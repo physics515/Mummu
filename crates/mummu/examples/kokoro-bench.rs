@@ -54,6 +54,10 @@ fn main() {
         )
         .expect("warm-up");
     let warm = t.elapsed().as_secs_f64();
+    if let Some(n) = std::env::var("KOKORO_PIPELINE").ok().and_then(|v| v.parse().ok()) {
+        pipeline(&model, &voice, &lines[1..], speed, n, load, warm);
+        return;
+    }
     let (mut synth, mut audio, mut first, mut first_audio) = (0.0, 0.0, 0.0, 0.0);
     // `KOKORO_STREAM=N`: stream the vocoder, first window N steps.
     let stream: Option<usize> = std::env::var("KOKORO_STREAM").ok().map(|v| v.parse().expect("KOKORO_STREAM"));
@@ -106,6 +110,42 @@ fn main() {
             ""
         },
         synth / audio,
+        peak_rss()
+    );
+}
+
+/// `KOKORO_PIPELINE=N`: sentence i+1's front end runs on an N-thread pool
+/// pinned to the slow cores while sentence i is vocoded on the main pool.
+/// RTF here is wall time over audio for the whole list.
+fn pipeline(model: &Kokoro, voice: &[f32], lines: &[Vec<u32>], speed: f32, n: usize, load: f64, warm: f64) {
+    let pool = mummu::backend::slow_pool(n).expect("slow pool");
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let t = Instant::now();
+    let (mut audio, mut first) = (0.0, 0.0);
+    std::thread::scope(|sc| {
+        let pool = &pool;
+        sc.spawn(move || {
+            for ids in lines {
+                let p = pool
+                    .install(|| model.prepare(ids, Kokoro::style_row(voice, ids.len()), speed))
+                    .expect("prepare");
+                tx.send(p).expect("send");
+            }
+        });
+        for (i, p) in rx.iter().enumerate() {
+            let s = model.vocode(p, Some(i as u64)).expect("vocode");
+            let secs = s.pcm.len() as f64 / f64::from(SAMPLE_RATE);
+            println!("  sentence {i}: {secs:.2}s audio done at {:.2}s", t.elapsed().as_secs_f64());
+            if i == 0 {
+                first = t.elapsed().as_secs_f64();
+            }
+            audio += secs;
+        }
+    });
+    let wall = t.elapsed().as_secs_f64();
+    println!(
+        "mummu pipelined({n} slow threads) speed {speed}: load {load:.2}s warm-up {warm:.2}s first {first:.2}s RTF {:.2} ({audio:.1}s audio) peak-rss {}",
+        wall / audio,
         peak_rss()
     );
 }

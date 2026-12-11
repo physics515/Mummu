@@ -186,32 +186,49 @@ pub fn cpu_device() -> burn::tensor::Device {
 /// The global pool was already built.
 pub fn use_fast_cores(threads: usize) -> Result<Vec<usize>, rayon::ThreadPoolBuildError> {
     let cpus = fast_cpus(threads);
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     let pin = {
         let cpus = cpus.clone();
-        move || {
-            if cpus.is_empty() {
-                return;
-            }
-            // SAFETY: a zeroed cpu_set_t is valid; the set lives on the stack
-            // for the duration of the call.
-            unsafe {
-                let mut set: libc::cpu_set_t = std::mem::zeroed();
-                for &c in &cpus {
-                    libc::CPU_SET(c, &mut set);
-                }
-                libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
-            }
-        }
+        move || pin_to(&cpus)
     };
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    let pin = || {};
     pin();
     rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .start_handler(move |_| pin())
         .build_global()?;
     Ok(cpus)
+}
+
+/// A rayon pool of `threads` workers pinned to the slowest CPUs (the
+/// complement of [`use_fast_cores`]'s set where frequencies are readable),
+/// for work that can overlap the main pool's, such as the next sentence's
+/// front end while the vocoder runs.
+///
+/// # Errors
+/// The pool can't be built.
+pub fn slow_pool(threads: usize) -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError> {
+    let mut all = fast_cpus(usize::MAX);
+    all.reverse();
+    let cpus: Vec<usize> = all.into_iter().take(threads).collect();
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .start_handler(move |_| pin_to(&cpus))
+        .build()
+}
+
+#[allow(unused_variables)]
+fn pin_to(cpus: &[usize]) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if !cpus.is_empty() {
+        // SAFETY: a zeroed cpu_set_t is valid; the set lives on the stack
+        // for the duration of the call.
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            for &c in cpus {
+                libc::CPU_SET(c, &mut set);
+            }
+            libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+        }
+    }
 }
 
 /// The `n` CPUs with the highest max frequency (ties by index).
