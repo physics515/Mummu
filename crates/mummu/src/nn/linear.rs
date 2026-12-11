@@ -32,3 +32,15 @@ pub fn linear2(lin: &Linear, x: Tensor<2>) -> Tensor<2> {
         None => y,
     }
 }
+
+/// A [`Linear`] over already-loaded tensors: `weight` `[in, out]` (burn's
+/// layout, i.e. a PyTorch weight transposed), optional `bias` `[out]`. For
+/// models whose loaders read raw tensors rather than through a burn store;
+/// the result runs through [`linear`] / [`linear2`] like any other.
+#[must_use]
+pub fn linear_from(weight: Tensor<2>, bias: Option<Tensor<1>>) -> Linear {
+    Linear {
+        weight: burn::module::Param::from_tensor(weight),
+        bias: bias.map(burn::module::Param::from_tensor),
+    }
+}

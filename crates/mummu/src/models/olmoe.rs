@@ -286,6 +286,7 @@ fn build(cfg: &OlmoeConfig, untied: bool, experts: Experts, device: &Device) -> 
         qk_norm_eps: Some(cfg.rms_norm_eps), // q/k RMSNorm over the whole
         qk_norm_projection: true,            // projection, pre head-split
         output_gate: false,
+        out_bias: false,
     };
     let moe_cfg = SparseMoeConfig {
         hidden_size: cfg.hidden_size,

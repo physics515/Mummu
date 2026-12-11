@@ -280,6 +280,7 @@ fn build(cfg: &Qwen2Config, device: &Device) -> Qwen2 {
         qk_norm_eps: None, // and no per-head q/k norm
         qk_norm_projection: false,
         output_gate: false,
+        out_bias: false,
     };
     let mlp_cfg = SwiGluMlpConfig {
         hidden_size: cfg.hidden_size,

@@ -334,6 +334,7 @@ impl Qwen4expConfig {
             qk_norm_eps: Some(self.rms_norm_eps),
             qk_norm_projection: false,
             output_gate: true,
+            out_bias: false,
         }
     }
 
