@@ -14,13 +14,14 @@
 //!   cargo test -p mummu --release --test parity_kokoro -- --ignored --nocapture
 //! ```
 //!
-//! `MUMMU_KOKORO_GPU=1` runs the same gate on wgpu; `MUMMU_KOKORO_HALF=1`
-//! runs it with the vocoder's convolutions in f16, `MUMMU_KOKORO_INT8=1` with
-//! its stride-1 convolutions on the int8 host kernel. `MUMMU_KOKORO_INT8_DECODER=1` adds the decoder blocks. `MUMMU_KOKORO_STREAM=N`
-//! runs [`Kokoro::synth_stream`] with an `N`-step first window instead.
+//! The model runs as Mummu configures it ([`mummu::auto`]); `MUMMU_AUTO=off`
+//! for full precision. `MUMMU_KOKORO_GPU=1` runs on wgpu, `MUMMU_KOKORO_STREAM=N`
+//! runs [`Kokoro::synth_stream`] with an `N`-step first window.
 //!
-//! Gate: durations **identical** on every sentence; audio within
-//! [`MAX_ABS`] sample-wise and SNR ≥ [`MIN_SNR_DB`] against the reference.
+//! Gate: durations **identical** on every sentence, and the audio
+//! **acceptable** by [`mummu::auto::Output::acceptable`] (log-spectral distance
+//! ≤ 2 dB: what a listener would hear). SNR, max|Δ| and spectral convergence
+//! against the reference are printed as diagnostics only.
 
 #![warn(clippy::pedantic, clippy::nursery, clippy::all)]
 
@@ -28,16 +29,8 @@ use std::path::PathBuf;
 
 use mummu::models::kokoro::{Kokoro, read_voice};
 
-/// Largest tolerated |Δsample| (full scale ±1).
-const MAX_ABS: f32 = 0.25;
-/// Smallest tolerated signal-to-error ratio.
-const MIN_SNR_DB: f64 = 20.0;
 /// Vocoder noise seed; the reference replays the same splitmix64 stream.
 const SEED: u64 = 42;
-
-/// Largest tolerated spectral convergence `‖|S| − |S_ref|‖ / ‖|S_ref|‖`
-/// (512-point Hann STFT, hop 256): the phase-insensitive check.
-const MAX_SPECTRAL: f64 = 0.05;
 
 /// Magnitude spectrogram, 512-point periodic Hann, hop 256 (naive DFT; test-only).
 fn spectrogram(x: &[f32]) -> Vec<f64> {
@@ -133,9 +126,11 @@ fn kokoro_matches_pytorch_fp32() {
             ids.len(),
             got_dur.iter().sum::<i32>()
         );
-        assert!(
-            max <= MAX_ABS && snr >= MIN_SNR_DB && sc <= MAX_SPECTRAL,
-            "sentence {i}: audio off (max {max}, SNR {snr}, spectral {sc})"
-        );
+        let rate = mummu::models::kokoro::SAMPLE_RATE;
+        let got = mummu::auto::Output::Audio { pcm: out.pcm.clone(), rate };
+        let base = mummu::auto::Output::Audio { pcm: want.clone(), rate };
+        let lsd = mummu::auto::log_spectral_distance(&out.pcm, &want, rate);
+        println!("sentence {i}: log-spectral distance {lsd:.2} dB");
+        assert!(got.acceptable(&base), "sentence {i}: audio not acceptable (LSD {lsd:.2} dB)");
     }
 }

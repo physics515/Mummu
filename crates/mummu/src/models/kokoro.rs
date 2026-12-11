@@ -1269,6 +1269,10 @@ impl crate::auto::QuantSite for Conv {
     fn calibration(&self) -> Option<Vec<f32>> {
         self.amax.clone()
     }
+
+    fn release(&mut self) {
+        self.int8 = None;
+    }
 }
 
 impl crate::auto::AutoModel for Kokoro {
@@ -1277,33 +1281,37 @@ impl crate::auto::AutoModel for Kokoro {
     }
 
     /// Five short assistant-style sentences with one `af_heart` style row.
-    fn run_sample(&self) -> Result<(), String> {
+    fn run_sample(&self) -> Result<crate::auto::Output, String> {
         let style: Vec<f32> = include_bytes!("kokoro-sample-style.f32")
             .chunks_exact(4)
             .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             .collect();
+        let mut pcm = Vec::new();
         for line in include_str!("kokoro-sample-ids.txt").lines() {
             let ids: Vec<u32> = line.split_whitespace().filter_map(|t| t.parse().ok()).collect();
-            self.synth(&ids, &style, 1.0, None).map_err(|e| e.to_string())?;
+            pcm.extend(self.synth(&ids, &style, 1.0, None).map_err(|e| e.to_string())?.pcm);
         }
-        Ok(())
+        Ok(crate::auto::Output::Audio { pcm, rate: SAMPLE_RATE })
     }
 
-    /// Stride-1 convs of the decode blocks and the vocoder. The encode block
-    /// and the F0/energy path stay fp32 (most quantisation-sensitive).
-    fn quant_sites(&mut self) -> Vec<&mut dyn crate::auto::QuantSite> {
+    /// Stride-1 convs of the decoder blocks (one group each) and of each
+    /// vocoder residual block (one group each: its host path needs all six).
+    fn quant_sites(&mut self) -> Vec<(usize, &mut dyn crate::auto::QuantSite)> {
         let d = &mut self.decoder;
-        let mut v: Vec<&mut dyn crate::auto::QuantSite> = Vec::new();
-        for b in &mut d.decode {
+        let mut v: Vec<(usize, &mut dyn crate::auto::QuantSite)> = Vec::new();
+        let mut g = 0;
+        for b in std::iter::once(&mut d.encode).chain(&mut d.decode) {
             for c in [&mut b.conv1, &mut b.conv2].into_iter().chain(b.conv1x1.as_mut()) {
-                v.push(c);
+                v.push((g, c));
             }
+            g += 1;
         }
-        let g = &mut d.generator;
-        for r in g.resblocks.iter_mut().chain(&mut g.noise_res) {
+        let gr = &mut d.generator;
+        for r in gr.resblocks.iter_mut().chain(&mut gr.noise_res) {
             for c in r.convs_mut() {
-                v.push(c);
+                v.push((g, c));
             }
+            g += 1;
         }
         v
     }

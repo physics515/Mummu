@@ -24,6 +24,115 @@ pub trait QuantSite {
     fn quantise(&mut self, amax: Option<Vec<f32>>) -> Result<(), String>;
     /// The calibration in use.
     fn calibration(&self) -> Option<Vec<f32>>;
+    /// Back to full precision (keeps the calibration).
+    fn release(&mut self);
+}
+
+/// A model's sample output, by kind: decides how [`tune`] judges whether an
+/// optimisation kept the output good (not closeness to any reference: each
+/// kind's measure is what a listener / reader would notice).
+pub enum Output {
+    /// Mono audio at `rate` Hz.
+    Audio { pcm: Vec<f32>, rate: u32 },
+    /// Next-token logits, `vocab` per row: judged by top-1 agreement.
+    Logits { rows: Vec<f32>, vocab: usize },
+    /// Embeddings, `dim` per row: judged by cosine.
+    Embeddings { rows: Vec<f32>, dim: usize },
+}
+
+/// Largest acceptable log-spectral distance (dB) for audio.
+pub const AUDIO_MAX_LSD_DB: f64 = 2.0;
+
+impl Output {
+    /// Is `self` (optimised) as good as `base` (full precision)?
+    #[must_use]
+    pub fn acceptable(&self, base: &Self) -> bool {
+        self.distance(base) <= 1.0
+    }
+
+    /// Normalised distance: ≤ 1 acceptable.
+    #[must_use]
+    pub fn distance(&self, base: &Self) -> f64 {
+        match (self, base) {
+            (Self::Audio { pcm: a, rate }, Self::Audio { pcm: b, .. }) => {
+                log_spectral_distance(a, b, *rate) / AUDIO_MAX_LSD_DB
+            }
+            (Self::Logits { rows: a, vocab }, Self::Logits { rows: b, .. }) => {
+                let am = |r: &[f32]| r.iter().enumerate().fold((0, f32::MIN), |m, (i, v)| if *v > m.1 { (i, *v) } else { m }).0;
+                let n = a.len() / vocab;
+                let agree = (0..n)
+                    .filter(|i| am(&a[i * vocab..(i + 1) * vocab]) == am(&b[i * vocab..(i + 1) * vocab]))
+                    .count();
+                // 98 % top-1 agreement is the bar.
+                (1.0 - agree as f64 / n.max(1) as f64) / 0.02
+            }
+            (Self::Embeddings { rows: a, dim }, Self::Embeddings { rows: b, .. }) => {
+                let n = a.len() / dim;
+                let worst = (0..n)
+                    .map(|i| {
+                        let (x, y) = (&a[i * dim..(i + 1) * dim], &b[i * dim..(i + 1) * dim]);
+                        let d: f64 = x.iter().zip(y).map(|(p, q)| f64::from(*p) * f64::from(*q)).sum();
+                        let nx: f64 = x.iter().map(|p| f64::from(*p).powi(2)).sum::<f64>().sqrt();
+                        let ny: f64 = y.iter().map(|p| f64::from(*p).powi(2)).sum::<f64>().sqrt();
+                        d / (nx * ny).max(1e-12)
+                    })
+                    .fold(1.0f64, f64::min);
+                // cosine ≥ 0.99.
+                (1.0 - worst) / 0.01
+            }
+            _ => f64::INFINITY,
+        }
+    }
+}
+
+/// Mean log-spectral distance (dB) over 25 ms frames, 40 log-spaced bands
+/// up to 8 kHz (speech-relevant), ignoring near-silent frames.
+#[must_use]
+pub fn log_spectral_distance(a: &[f32], b: &[f32], rate: u32) -> f64 {
+    let n = a.len().min(b.len());
+    let win = (rate as usize / 40).max(64);
+    let hop = win / 2;
+    let bands: Vec<f64> = (0..=40).map(|i| 80.0 * (8000.0f64 / 80.0).powf(f64::from(i) / 40.0)).collect();
+    let spec = |x: &[f32]| -> Vec<f64> {
+        bands
+            .windows(2)
+            .map(|w| {
+                let (lo, hi) = (w[0], w[1]);
+                let k0 = (lo * win as f64 / f64::from(rate)).floor() as usize;
+                let k1 = ((hi * win as f64 / f64::from(rate)).ceil() as usize).max(k0 + 1);
+                let mut e = 0.0;
+                for k in k0..k1 {
+                    let (mut re, mut im) = (0.0f64, 0.0f64);
+                    for (t, v) in x.iter().enumerate() {
+                        let h = 0.5 - 0.5 * (std::f64::consts::TAU * t as f64 / win as f64).cos();
+                        let ph = std::f64::consts::TAU * (k * t) as f64 / win as f64;
+                        re += f64::from(*v) * h * ph.cos();
+                        im -= f64::from(*v) * h * ph.sin();
+                    }
+                    e += re * re + im * im;
+                }
+                e
+            })
+            .collect()
+    };
+    let (mut sum, mut cnt) = (0.0, 0usize);
+    let mut s = 0;
+    while s + win <= n {
+        let (fa, fb) = (&a[s..s + win], &b[s..s + win]);
+        if fb.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / win as f64 > 1e-6 {
+            let (sa, sb) = (spec(fa), spec(fb));
+            let d: f64 = sa
+                .iter()
+                .zip(&sb)
+                .map(|(p, q)| (10.0 * ((p + 1e-10) / (q + 1e-10)).log10()).powi(2))
+                .sum::<f64>()
+                / sa.len() as f64;
+            sum += d.sqrt();
+            cnt += 1;
+        }
+        s += hop * 4; // every 4th hop: plenty for a mean
+    }
+    if cnt == 0 { 0.0 } else { sum / cnt as f64 }
 }
 
 /// What [`tune`] needs from a model.
@@ -34,9 +143,11 @@ pub trait AutoModel {
     ///
     /// # Errors
     /// The model fails.
-    fn run_sample(&self) -> Result<(), String>;
-    /// Layers to calibrate and run in int8 (empty: none).
-    fn quant_sites(&mut self) -> Vec<&mut dyn QuantSite>;
+    fn run_sample(&self) -> Result<Output, String>;
+    /// Layers that may run in int8 (empty: none), each with a group id:
+    /// [`tune`] keeps or drops whole groups (layers that must switch
+    /// together, or a block).
+    fn quant_sites(&mut self) -> Vec<(usize, &mut dyn QuantSite)>;
     /// Run future work on `pool` (None: the caller's).
     fn set_pool(&mut self, pool: Option<Arc<rayon::ThreadPool>>);
 }
@@ -89,26 +200,75 @@ pub fn tune<M: AutoModel>(m: &mut M, cpu: bool) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Calib {
+    amax: Vec<Option<Vec<f32>>>,
+    on: Vec<bool>,
+}
+
+fn apply<M: AutoModel>(m: &mut M, on: &[bool]) -> Result<(), String> {
+    for ((_, s), on) in m.quant_sites().into_iter().zip(on) {
+        if *on { s.quantise(None)? } else { s.release() }
+    }
+    Ok(())
+}
+
+/// Calibrate every site on the sample, quantise, and if the output is no
+/// longer acceptable drop (back to full precision) the group whose int8
+/// costs the most, until it is. Cached with the calibration.
 fn calibrate<M: AutoModel>(m: &mut M, key: &str) -> Result<(), String> {
-    if m.quant_sites().is_empty() {
+    let n = m.quant_sites().len();
+    if n == 0 {
         return Ok(());
     }
-    let cached: Option<Vec<Option<Vec<f32>>>> =
-        crate::persist::read(key).and_then(|s| serde_json::from_str(&s).ok());
-    if let Some(c) = cached.filter(|c| c.len() == m.quant_sites().len()) {
-        for (s, a) in m.quant_sites().into_iter().zip(c) {
+    if let Some(c) = crate::persist::read(key)
+        .and_then(|s| serde_json::from_str::<Calib>(&s).ok())
+        .filter(|c| c.amax.len() == n && c.on.len() == n)
+    {
+        for ((_, s), a) in m.quant_sites().into_iter().zip(c.amax) {
             s.quantise(a)?;
         }
-        return Ok(());
+        return apply(m, &c.on);
     }
-    m.quant_sites().into_iter().for_each(QuantSite::begin_calibration);
-    m.run_sample()?;
-    let mut out = Vec::new();
-    for s in m.quant_sites() {
+    m.quant_sites().into_iter().for_each(|(_, s)| s.begin_calibration());
+    let base = m.run_sample()?; // full precision while recording
+    let groups: Vec<usize> = m.quant_sites().iter().map(|(g, _)| *g).collect();
+    let mut on = vec![true; n];
+    for (_, s) in m.quant_sites() {
         s.quantise(None)?;
-        out.push(s.calibration());
     }
-    if let Ok(j) = serde_json::to_string(&out) {
+    let trace = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace");
+    let mut dist = m.run_sample()?.distance(&base);
+    if trace {
+        eprintln!("mummu::auto: all {n} sites int8 -> distance {dist:.3}");
+    }
+    let mut ids: Vec<usize> = groups.clone();
+    ids.sort_unstable();
+    ids.dedup();
+    while dist > 1.0 {
+        // The group whose return to full precision helps most.
+        let mut best: Option<(f64, usize)> = None;
+        for &g in &ids {
+            let trial: Vec<bool> = on.iter().zip(&groups).map(|(o, gg)| *o && *gg != g).collect();
+            if trial == on {
+                continue;
+            }
+            apply(m, &trial)?;
+            let d = m.run_sample()?.distance(&base);
+            if best.is_none_or(|b| d < b.0) {
+                best = Some((d, g));
+            }
+        }
+        let Some((d, g)) = best else { break };
+        on.iter_mut().zip(&groups).filter(|(_, gg)| **gg == g).for_each(|(o, _)| *o = false);
+        dist = d;
+        if trace {
+            eprintln!("mummu::auto: group {g} back to full precision -> distance {dist:.3}");
+        }
+    }
+    apply(m, &on)?;
+    let amax = m.quant_sites().iter().map(|(_, s)| s.calibration()).collect();
+    if let Ok(j) = serde_json::to_string(&Calib { amax, on }) {
         crate::persist::write(key, &j);
     }
     Ok(())
