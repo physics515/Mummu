@@ -5,7 +5,12 @@
 //! - the worker count and CPU pinning (fastest CPUs first, timed on the
 //!   sample),
 //! - int8 calibration for every [`QuantSite`] (per-channel activation maxima
-//!   recorded on the sample, used for SmoothQuant migration).
+//!   recorded on the sample, used for SmoothQuant migration),
+//! - every [`Knob`] ([`tune_knobs`]): lossy shortcuts (frame gating, conv
+//!   channel experts, LSTM pruning, MoE top-k, …) and lossless placements
+//!   (prefetch, hot staging, …), each at the most aggressive setting whose
+//!   sample output stays [`Output::acceptable`] against full precision and
+//!   that is measurably faster, timed back-to-back with the incumbent.
 //!
 //! Results live in [`crate::persist`], so the first load pays for the tune
 //! and later loads read it. New models get every rule here by implementing
@@ -32,12 +37,18 @@ pub trait QuantSite {
 /// optimisation kept the output good (not closeness to any reference: each
 /// kind's measure is what a listener / reader would notice).
 pub enum Output {
-    /// Mono audio at `rate` Hz, optionally of speech meant to say `text`.
-    /// With `text` and a Whisper checkpoint ([`crate::eval::asr`]) it is
-    /// judged by intelligibility: the transcript's word error rate may rise
-    /// at most [`AUDIO_MAX_WER_RISE`] over the full-precision run's.
-    /// Otherwise (no text, no ASR) by log-spectral distance.
+    /// Mono audio at `rate` Hz, optionally of speech meant to say `text`;
+    /// judged as one [`Self::Clips`] item.
     Audio { pcm: Vec<f32>, rate: u32, text: Option<String> },
+    /// Several mono clips at `rate` Hz (e.g. one per sentence), each
+    /// optionally with the text it should say (`texts` empty or one per
+    /// clip). Judged by the worst clip, so a loss confined to a short
+    /// utterance is not averaged away by long ones. A clip with text and a
+    /// Whisper checkpoint ([`crate::eval::asr`]) is judged by
+    /// intelligibility: its word error rate may rise at most
+    /// [`AUDIO_MAX_WER_RISE`] over the full-precision clip's. Otherwise by
+    /// log-spectral distance.
+    Clips { clips: Vec<Vec<f32>>, texts: Vec<String>, rate: u32 },
     /// Next-token logits, `vocab` per row: judged by top-1 agreement.
     Logits { rows: Vec<f32>, vocab: usize },
     /// Embeddings, `dim` per row: judged by cosine.
@@ -67,17 +78,13 @@ impl Output {
     #[must_use]
     pub fn distance(&self, base: &Self) -> f64 {
         match (self, base) {
-            (Self::Audio { pcm: a, rate, text }, Self::Audio { pcm: b, rate: rb, .. }) => {
-                let by_wer = text.as_deref().and_then(|t| {
-                    let w = crate::eval::asr()?;
-                    let got = crate::eval::wer(t, &crate::eval::transcribe(&w, a, *rate).ok()?);
-                    let base = crate::eval::wer(t, &crate::eval::transcribe(&w, b, *rb).ok()?);
-                    if std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace") {
-                        eprintln!("mummu::auto: WER {got:.3} vs full precision {base:.3}");
-                    }
-                    Some((got - base).max(0.0) / AUDIO_MAX_WER_RISE)
-                });
-                by_wer.unwrap_or_else(|| log_spectral_distance(a, b, *rate) / AUDIO_MAX_LSD_DB)
+            (Self::Audio { pcm: a, rate, text }, Self::Audio { pcm: b, .. }) => {
+                audio_distance(&[(a, b, text.as_deref())], *rate)
+            }
+            (Self::Clips { clips: a, texts, rate }, Self::Clips { clips: b, .. }) if a.len() == b.len() => {
+                let items: Vec<_> =
+                    a.iter().zip(b).enumerate().map(|(i, (a, b))| (a, b, texts.get(i).map(String::as_str))).collect();
+                audio_distance(&items, *rate)
             }
             (Self::Task { correct: a }, Self::Task { correct: b }) => {
                 let n = |v: &[bool]| v.iter().filter(|c| **c).count();
@@ -109,6 +116,43 @@ impl Output {
             _ => f64::INFINITY,
         }
     }
+}
+
+/// Worst normalised distance over `(optimised, full precision, text)`
+/// clips: WER rise when the clip has text and Whisper is available, else
+/// log-spectral distance.
+fn audio_distance(items: &[(&Vec<f32>, &Vec<f32>, Option<&str>)], rate: u32) -> f64 {
+    let trace = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace");
+    let asr = crate::eval::asr();
+    let mut worst = 0.0f64;
+    let mut notes = Vec::new();
+    for (a, b, text) in items {
+        let by_wer = text.zip(asr.as_ref()).and_then(|(t, w)| {
+            let got = crate::eval::wer(t, &crate::eval::transcribe(w, a, rate).ok()?);
+            let base = crate::eval::wer(t, &crate::eval::transcribe(w, b, rate).ok()?);
+            Some((got, base))
+        });
+        let d = match by_wer {
+            Some((got, base)) => {
+                if trace {
+                    notes.push(format!("WER {got:.2}/{base:.2}"));
+                }
+                (got - base).max(0.0) / AUDIO_MAX_WER_RISE
+            }
+            None => {
+                let l = log_spectral_distance(a, b, rate);
+                if trace {
+                    notes.push(format!("LSD {l:.2} dB"));
+                }
+                l / AUDIO_MAX_LSD_DB
+            }
+        };
+        worst = worst.max(d);
+    }
+    if trace {
+        eprintln!("mummu::auto: audio per clip (optimised/full precision): {}", notes.join(", "));
+    }
+    worst
 }
 
 /// Mean log-spectral distance (dB) over 25 ms frames, 40 log-spaced bands
@@ -182,6 +226,20 @@ pub trait AutoModel {
     }
     /// Put knob `knob` at `setting` (`0` = exact / off).
     fn set_knob(&mut self, _knob: usize, _setting: usize) {}
+    /// What `setting` of knob `knob` means, for traces.
+    fn describe_knob(&self, _knob: usize, setting: usize) -> String {
+        format!("setting {setting}")
+    }
+    /// Gather what the knobs need (calibration statistics, clusterings,
+    /// routers) from a run of the sample, or restore it from `cached` (a
+    /// string this returned before). Returns the state to cache. Called
+    /// before [`Self::knobs`], whose settings counts may depend on it.
+    ///
+    /// # Errors
+    /// The model fails.
+    fn prepare_knobs(&mut self, _cached: Option<&str>) -> Result<Option<String>, String> {
+        Ok(None)
+    }
 }
 
 /// One optimisation a model exposes: settings `0..settings`, `0` exact (or
@@ -196,98 +254,163 @@ pub struct Knob {
     pub settings: usize,
 }
 
-/// A setting must beat setting 0 by this share of its time to count as
+/// A setting must beat the incumbent by this share of its time to count as
 /// "measurably faster".
 pub const KNOB_SPEED_MARGIN: f64 = 0.03;
 
-/// Best of two timed sample runs (seconds) and the first run's output.
-fn timed_sample<M: AutoModel>(m: &M) -> Result<(Output, f64), String> {
+fn trace_on() -> bool {
+    std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace")
+}
+
+fn timed<M: AutoModel>(m: &M) -> Result<(f64, Output), String> {
     let t = std::time::Instant::now();
-    let out = m.run_sample()?;
-    let a = t.elapsed().as_secs_f64();
-    let t = std::time::Instant::now();
-    m.run_sample()?;
-    Ok((out, a.min(t.elapsed().as_secs_f64())))
+    let o = m.run_sample()?;
+    Ok((t.elapsed().as_secs_f64(), o))
+}
+
+/// Best-of-two times of settings `a` and `b` of `knob`, interleaved
+/// (a, b, a, b): load on a shared machine drifts between trials, so each
+/// pair sees the same conditions.
+fn race<M: AutoModel>(m: &mut M, knob: usize, a: usize, b: usize) -> Result<(f64, f64), String> {
+    let (mut ta, mut tb) = (f64::MAX, f64::MAX);
+    for _ in 0..2 {
+        m.set_knob(knob, a);
+        ta = ta.min(timed(m)?.0);
+        m.set_knob(knob, b);
+        tb = tb.min(timed(m)?.0);
+    }
+    Ok((ta, tb))
 }
 
 /// Search one knob with every other knob where it is: returns the chosen
-/// setting (left applied). `base` is the all-exact output.
+/// setting (left applied). `base` is the full-precision output.
+///
+/// Settings are tried mildest first. Each is judged first (one run, which
+/// also warms it); an unacceptable one ends the search (more aggressive
+/// only gets worse). An acceptable one is raced against the incumbent and
+/// becomes it when [`KNOB_SPEED_MARGIN`] faster. If the mildest setting is
+/// not faster at all, the family is skipped.
 ///
 /// # Errors
 /// The sample fails.
 pub fn search_knob<M: AutoModel>(m: &mut M, knob: usize, settings: usize, base: &Output) -> Result<usize, String> {
-    let trace = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace");
-    m.set_knob(knob, 0);
-    m.run_sample()?; // warm
-    let (_, t0) = timed_sample(m)?;
-    let mut best = 0;
+    let trace = trace_on();
+    let mut cur = 0;
     for s in 1..settings {
         m.set_knob(knob, s);
-        let (out, t) = timed_sample(m)?;
-        let ok = out.acceptable(base);
+        let (_, out) = timed(m)?;
+        let d = out.distance(base);
+        if d > 1.0 {
+            if trace {
+                eprintln!("mummu::auto: knob {knob} {}: distance {d:.3} (not acceptable)", m.describe_knob(knob, s));
+            }
+            break;
+        }
+        let (tc, t) = race(m, knob, cur, s)?;
         if trace {
             eprintln!(
-                "mummu::auto: knob {knob} setting {s}: distance {:.3}, {:.1} ms vs {:.1} ms",
-                out.distance(base),
+                "mummu::auto: knob {knob} {}: {:.1} ms vs {} {:.1} ms, distance {d:.3}",
+                m.describe_knob(knob, s),
                 t * 1e3,
-                t0 * 1e3
+                m.describe_knob(knob, cur),
+                tc * 1e3
             );
         }
-        if !ok {
-            break; // settings are ordered: more aggressive only gets worse
-        }
-        if t < t0 * (1.0 - KNOB_SPEED_MARGIN) {
-            best = s;
+        if t < tc * (1.0 - KNOB_SPEED_MARGIN) {
+            cur = s;
+        } else if s == 1 && t >= tc {
+            break; // the mildest step buys nothing: skip the family
         }
     }
-    m.set_knob(knob, best);
-    Ok(best)
+    m.set_knob(knob, cur);
+    Ok(cur)
 }
 
-/// Pick and apply every knob's setting (cached per weights × machine; a
-/// choice made on a busy machine is redone on a quiet load). Runs on any
-/// device: unlike [`tune`] it changes nothing host-specific.
-/// `MUMMU_AUTO=off` leaves every knob at 0.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct KnobCache {
+    /// [`AutoModel::prepare_knobs`]'s state.
+    state: Option<String>,
+    /// Chosen setting per knob name.
+    picks: Vec<(String, usize)>,
+    /// Tuned on a loaded machine: provisional, redone on a quiet load.
+    busy: bool,
+}
+
+/// Pick and apply every knob's setting (cached per weights × machine with
+/// the knobs' prepared state; a choice made on a busy machine is redone on
+/// a quiet load, reusing the state). Runs on any device. `MUMMU_AUTO=off`
+/// leaves every knob at 0.
 ///
 /// # Errors
 /// The sample fails.
 pub fn tune_knobs<M: AutoModel>(m: &mut M) -> Result<Vec<usize>, String> {
+    tune_knobs_with(m, None)
+}
+
+/// [`tune_knobs`]; with `quant` (the int8 groups [`tune`] kept on), the
+/// full-precision reference is taken with every [`QuantSite`] released.
+fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>) -> Result<Vec<usize>, String> {
+    let off = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0");
+    let trace = trace_on();
+    let key = format!("knobs-v5-{}-{}", m.weights_id(), crate::persist::cpu_fingerprint());
+    let all = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+    let cached = if off {
+        None
+    } else {
+        crate::persist::read(&key).and_then(|s| serde_json::from_str::<KnobCache>(&s).ok())
+    };
+    if off {
+        let n = m.knobs().len();
+        (0..n).for_each(|i| m.set_knob(i, 0));
+        return Ok(vec![0; n]);
+    }
+    let state = m.prepare_knobs(cached.as_ref().and_then(|c| c.state.as_deref()))?;
     let knobs = m.knobs();
     if knobs.is_empty() {
         return Ok(Vec::new());
     }
-    if std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0") {
-        (0..knobs.len()).for_each(|i| m.set_knob(i, 0));
-        return Ok(vec![0; knobs.len()]);
+    if let Some(c) = cached.filter(|c| !c.busy || machine_busy(all)) {
+        let picks: Option<Vec<usize>> = knobs
+            .iter()
+            .map(|k| c.picks.iter().find(|(n, _)| *n == k.name).map(|(_, s)| (*s).min(k.settings - 1)))
+            .collect();
+        if let Some(picks) = picks {
+            for (i, s) in picks.iter().enumerate() {
+                m.set_knob(i, *s);
+                if trace && *s > 0 {
+                    eprintln!("mummu::auto: knob {} at {} (cached)", knobs[i].name, m.describe_knob(i, *s));
+                }
+            }
+            return Ok(picks);
+        }
     }
-    let key = format!("{}-{}", m.weights_id(), crate::persist::cpu_fingerprint());
-    let all = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
-    let cached: Vec<Option<usize>> = knobs
-        .iter()
-        .map(|k| {
-            let v = crate::persist::read(&format!("knob-{key}-{}", k.name))?;
-            let mut it = v.split_whitespace();
-            let s: usize = it.next()?.parse().ok()?;
-            let busy = it.next() == Some("busy");
-            (s < k.settings && (!busy || machine_busy(all))).then_some(s)
-        })
-        .collect();
-    if cached.iter().all(Option::is_some) {
-        let picks: Vec<usize> = cached.into_iter().map(Option::unwrap_or_default).collect();
-        picks.iter().enumerate().for_each(|(i, s)| m.set_knob(i, *s));
-        return Ok(picks);
-    }
+    let t0 = std::time::Instant::now();
     (0..knobs.len()).for_each(|i| m.set_knob(i, 0));
-    let base = m.run_sample()?;
+    // Full-precision reference: the quality bar every knob is judged by.
+    let base = match quant {
+        Some(on) => {
+            m.quant_sites().into_iter().for_each(|(_, s)| s.release());
+            let base = m.run_sample()?;
+            apply(m, on)?;
+            base
+        }
+        None => m.run_sample()?,
+    };
     let busy = machine_busy(all);
     let mut picks = Vec::with_capacity(knobs.len());
     for (i, k) in knobs.iter().enumerate() {
         let s = search_knob(m, i, k.settings, &base)?;
-        crate::persist::write(
-            &format!("knob-{key}-{}", k.name),
-            &if busy { format!("{s} busy") } else { s.to_string() },
-        );
+        if trace {
+            eprintln!("mummu::auto: knob {} -> {}", k.name, m.describe_knob(i, s));
+        }
         picks.push(s);
+    }
+    if trace {
+        eprintln!("mummu::auto: knobs tuned in {:.1} s{}", t0.elapsed().as_secs_f64(), if busy { " (busy: provisional)" } else { "" });
+    }
+    let c = KnobCache { state, picks: knobs.iter().map(|k| k.name.clone()).zip(picks.iter().copied()).collect(), busy };
+    if let Ok(j) = serde_json::to_string(&c) {
+        crate::persist::write(&key, &j);
     }
     Ok(picks)
 }
@@ -553,21 +676,106 @@ pub fn file_id(path: &std::path::Path) -> String {
     format!("{:016x}", h.finish())
 }
 
+/// How [`tune`] left a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tuned {
+    /// Fully tuned (from the cache or just now).
+    Done,
+    /// [`crate::init`] is tuning these weights in the background: the model
+    /// runs on safe defaults (cached int8 calibration if any, the caller's
+    /// pool, every knob exact) until [`tune_ready`] says the tune landed;
+    /// then calling [`tune`] again applies it from the cache.
+    Deferred,
+}
+
+/// Background-tune bookkeeping for [`crate::init`]: weights ids queued or
+/// running, and those finished.
+#[derive(Default)]
+struct Background {
+    pending: std::collections::HashSet<String>,
+    done: std::collections::HashSet<String>,
+}
+
+fn background() -> &'static std::sync::Mutex<Background> {
+    static B: std::sync::OnceLock<std::sync::Mutex<Background>> = std::sync::OnceLock::new();
+    B.get_or_init(Default::default)
+}
+
+thread_local! {
+    /// Set on [`crate::init`]'s tuning thread: tune in the foreground of
+    /// that thread, on `pool` (the slow cores), and skip the thread-count
+    /// search (timings on the slow cores say nothing about the fast ones).
+    static BG_POOL: std::cell::RefCell<Option<Arc<rayon::ThreadPool>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn background_queue(id: &str) {
+    if let Ok(mut b) = background().lock() {
+        b.pending.insert(id.to_string());
+    }
+}
+
+pub(crate) fn background_finish(id: &str) {
+    if let Ok(mut b) = background().lock() {
+        b.pending.remove(id);
+        b.done.insert(id.to_string());
+    }
+}
+
+pub(crate) fn with_background_pool<T>(pool: Arc<rayon::ThreadPool>, f: impl FnOnce() -> T) -> T {
+    BG_POOL.with(|p| *p.borrow_mut() = Some(pool));
+    let r = f();
+    BG_POOL.with(|p| *p.borrow_mut() = None);
+    r
+}
+
+/// Has [`crate::init`]'s background tune of `weights_id` finished (so a
+/// [`Tuned::Deferred`] model can call [`tune`] again and pick it up)?
+#[must_use]
+pub fn tune_ready(weights_id: &str) -> bool {
+    background().lock().is_ok_and(|b| b.done.contains(weights_id))
+}
+
+fn background_pending(weights_id: &str) -> bool {
+    background().lock().is_ok_and(|b| b.pending.contains(weights_id))
+}
+
 /// Tune `m` for this machine (cached). On a non-CPU device pass
 /// `cpu = false`: nothing host-side is changed.
 ///
+/// Never blocks on a tune [`crate::init`] is running in the background:
+/// then the model gets safe defaults and [`Tuned::Deferred`].
+///
 /// # Errors
 /// Sampling, quantising or building the pool fails.
-pub fn tune<M: AutoModel>(m: &mut M, cpu: bool) -> Result<(), String> {
+pub fn tune<M: AutoModel>(m: &mut M, cpu: bool) -> Result<Tuned, String> {
     // `MUMMU_AUTO=off`: diagnostic baseline (no tuning, fp32 everywhere).
     if !cpu || std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0") {
-        return Ok(());
+        return Ok(Tuned::Done);
     }
     let key = format!("{}-{}", m.weights_id(), crate::persist::cpu_fingerprint());
-    calibrate(m, &format!("calib-{key}"))?;
+    let ckey = format!("calib-{key}");
+    let tkey = format!("threads-{key}");
+    let kkey = format!("knobs-v5-{key}");
+    let bg = BG_POOL.with(|p| p.borrow().clone());
+    if bg.is_none() && background_pending(&m.weights_id()) {
+        let cached = |k: &str| crate::persist::read(k).is_some();
+        if !(cached(&ckey) && cached(&tkey) && cached(&kkey)) {
+            // Safe defaults: int8 only from a cached calibration, every knob
+            // exact, the caller's pool.
+            if cached(&ckey) {
+                calibrate(m, &ckey)?;
+            }
+            let n = m.knobs().len();
+            (0..n).for_each(|i| m.set_knob(i, 0));
+            return Ok(Tuned::Deferred);
+        }
+    }
+    if let Some(p) = &bg {
+        m.set_pool(Some(Arc::clone(p)));
+    }
+    let on = calibrate(m, &ckey)?;
     let ranked = crate::backend::cpus_ranked();
     let all = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
-    let tkey = format!("threads-{key}");
     // "n" or "n busy": a tune taken while the machine was loaded is
     // provisional and is redone on a later, quiet load.
     let cached = crate::persist::read(&tkey).and_then(|v| {
@@ -576,7 +784,13 @@ pub fn tune<M: AutoModel>(m: &mut M, cpu: bool) -> Result<(), String> {
         Some((n, it.next() == Some("busy")))
     });
     let n = match cached {
-        Some((n, busy)) if !busy || machine_busy(all) => n,
+        Some((n, busy)) if !busy || machine_busy(all) || bg.is_some() => n,
+        _ if bg.is_some() => {
+            // Background: the fast cluster's size (not timed; see BG_POOL).
+            let n = fast_cluster(&ranked).max(2).min(all);
+            crate::persist::write(&tkey, &n.to_string());
+            n
+        }
         _ => {
             let busy = machine_busy(all);
             let n = tune_threads(m, &ranked, all)?;
@@ -584,8 +798,22 @@ pub fn tune<M: AutoModel>(m: &mut M, cpu: bool) -> Result<(), String> {
             n
         }
     };
-    m.set_pool(Some(Arc::new(pool_of(&ranked, n)?)));
-    Ok(())
+    if bg.is_none() {
+        m.set_pool(Some(Arc::new(pool_of(&ranked, n)?)));
+    }
+    tune_knobs_with(m, Some(&on))?;
+    Ok(Tuned::Done)
+}
+
+/// CPUs in the fastest frequency cluster (all of them when uniform).
+fn fast_cluster(ranked: &[usize]) -> usize {
+    let freq = |c: usize| {
+        std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{c}/cpufreq/cpuinfo_max_freq")).unwrap_or_default()
+    };
+    match ranked.first() {
+        Some(&f) => ranked.iter().take_while(|&&c| freq(c) == freq(f)).count(),
+        None => std::thread::available_parallelism().map_or(4, std::num::NonZero::get),
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -604,10 +832,10 @@ fn apply<M: AutoModel>(m: &mut M, on: &[bool]) -> Result<(), String> {
 /// Calibrate every site on the sample, quantise, and if the output is no
 /// longer acceptable drop (back to full precision) the group whose int8
 /// costs the most, until it is. Cached with the calibration.
-fn calibrate<M: AutoModel>(m: &mut M, key: &str) -> Result<(), String> {
+fn calibrate<M: AutoModel>(m: &mut M, key: &str) -> Result<Vec<bool>, String> {
     let n = m.quant_sites().len();
     if n == 0 {
-        return Ok(());
+        return Ok(Vec::new());
     }
     if let Some(c) = crate::persist::read(key)
         .and_then(|s| serde_json::from_str::<Calib>(&s).ok())
@@ -616,7 +844,8 @@ fn calibrate<M: AutoModel>(m: &mut M, key: &str) -> Result<(), String> {
         for ((_, s), a) in m.quant_sites().into_iter().zip(c.amax) {
             s.quantise(a)?;
         }
-        return apply(m, &c.on);
+        apply(m, &c.on)?;
+        return Ok(c.on);
     }
     m.quant_sites().into_iter().for_each(|(_, s)| s.begin_calibration());
     let base = m.run_sample()?; // full precision while recording
@@ -656,10 +885,10 @@ fn calibrate<M: AutoModel>(m: &mut M, key: &str) -> Result<(), String> {
     }
     apply(m, &on)?;
     let amax = m.quant_sites().iter().map(|(_, s)| s.calibration()).collect();
-    if let Ok(j) = serde_json::to_string(&Calib { amax, on }) {
+    if let Ok(j) = serde_json::to_string(&Calib { amax, on: on.clone() }) {
         crate::persist::write(key, &j);
     }
-    Ok(())
+    Ok(on)
 }
 
 /// Is the machine loaded enough to skew timings (1-minute load average

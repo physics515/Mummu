@@ -77,6 +77,10 @@ fn main() {
         .expect("synth");
         let dt = t.elapsed().as_secs_f64();
         let secs = s.pcm.len() as f64 / f64::from(SAMPLE_RATE);
+        // `KOKORO_WAV_DIR=dir`: save each sentence as `dir/s{i}.wav`.
+        if let Some(d) = std::env::var_os("KOKORO_WAV_DIR") {
+            write_wav(&Path::new(&d).join(format!("s{i}.wav")), &s.pcm);
+        }
         println!(
             "  sentence {i}: {} tokens, {secs:.2}s audio in {dt:.2}s (durations {:.2}s, prosody+decoder {:.2}s, vocoder {:.2}s)",
             ids.len(),
@@ -133,6 +137,28 @@ fn pipeline(model: &Kokoro, voice: &[f32], lines: &[Vec<u32>], speed: f32, n: us
         wall / audio,
         peak_rss()
     );
+}
+
+/// 16-bit PCM mono WAV.
+fn write_wav(p: &Path, pcm: &[f32]) {
+    let n = pcm.len() as u32 * 2;
+    let mut b = Vec::with_capacity(44 + n as usize);
+    b.extend_from_slice(b"RIFF");
+    b.extend_from_slice(&(36 + n).to_le_bytes());
+    b.extend_from_slice(b"WAVEfmt ");
+    b.extend_from_slice(&16u32.to_le_bytes());
+    b.extend_from_slice(&1u16.to_le_bytes());
+    b.extend_from_slice(&1u16.to_le_bytes());
+    b.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    b.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
+    b.extend_from_slice(&2u16.to_le_bytes());
+    b.extend_from_slice(&16u16.to_le_bytes());
+    b.extend_from_slice(b"data");
+    b.extend_from_slice(&n.to_le_bytes());
+    for v in pcm {
+        b.extend_from_slice(&((v.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+    }
+    std::fs::write(p, b).expect("write wav");
 }
 
 /// Peak resident memory (`VmHWM`), where `/proc` has it.
