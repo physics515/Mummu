@@ -71,9 +71,14 @@ pub fn partition(g: &mut Graph, id: &str, want_clusters: usize, device: &Device)
         let Block::Ffn { dense: Some(m), .. } = &g.nodes[ni].block else {
             return None;
         };
-        let gate_w = m.gate_proj.weight.val(); // [hidden, inter]
-        let up_w = m.up_proj.weight.val();
-        let down_w = m.down_proj.weight.val(); // [inter, hidden]
+        // A packed (quantized) FFN is clustered in f32 and each cluster
+        // re-packed at Q4 — the same packed GEMV/GEMM path the dense block
+        // runs on, so the two are compared like for like.
+        let packed = matches!(m.gate_proj.weight.val().dtype(), burn::tensor::DType::QFloat(_));
+        let float = |w: Tensor<2>| if packed { w.dequantize() } else { w };
+        let gate_w = float(m.gate_proj.weight.val()); // [hidden, inter]
+        let up_w = float(m.up_proj.weight.val());
+        let down_w = float(m.down_proj.weight.val()); // [inter, hidden]
         let [hidden, inter] = gate_w.dims();
         let clusters = crate::partition::cluster_count(inter, want_clusters, CLUSTER_BLOCK);
         let perm = permutation(id, layer, &host(gate_w.clone()), &host(up_w.clone()), hidden, inter, clusters);
@@ -86,16 +91,23 @@ pub fn partition(g: &mut Graph, id: &str, want_clusters: usize, device: &Device)
                     TensorData::new(idx, [cols.len()]),
                     (device, crate::backend::int_dtype(device)),
                 );
-                let weights = ExpertWeights {
-                    gate: Param::from_tensor(gate_w.clone().select(1, idx.clone())),
-                    up: Param::from_tensor(up_w.clone().select(1, idx.clone())),
-                    down: Param::from_tensor(down_w.clone().select(0, idx)),
+                let pack = |w: Tensor<2>| {
+                    let q = crate::quant::QuantPolicy::Q4;
+                    Param::from_tensor(if packed && q.eligible(&w.dims()) { crate::quant::quantize_weight(q, w) } else { w })
                 };
-                let bytes = (3 * hidden * cols.len() * 4) as u64;
+                let weights = ExpertWeights {
+                    gate: pack(gate_w.clone().select(1, idx.clone())),
+                    up: pack(up_w.clone().select(1, idx.clone())),
+                    down: pack(down_w.clone().select(0, idx)),
+                };
+                let bytes = (3 * hidden * cols.len() * if packed { 1 } else { 4 }) as u64;
                 Arc::new(DeviceExpert {
                     weights,
                     device: device.clone(),
-                    tier: crate::tier::Tier { device: 0, precision: crate::pack::Precision::F32 },
+                    tier: crate::tier::Tier {
+                        device: 0,
+                        precision: if packed { crate::pack::Precision::Q4 } else { crate::pack::Precision::F32 },
+                    },
                     bytes,
                     native_ok: std::sync::atomic::AtomicBool::new(true),
                 }) as Arc<dyn ExpertExec>

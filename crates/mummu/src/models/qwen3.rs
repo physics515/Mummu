@@ -230,6 +230,10 @@ pub struct LoadedQwen3 {
     /// config-driven EOS/BOS/PAD ids from it (`eos_id()`, `bos_id()`, …). `None`
     /// for a GGUF load (self-contained; no sibling file) or a dir without one.
     pub tokenizer_config: Option<crate::tok_config::TokenizerConfig>,
+    /// This model as an onboarded graph ([`crate::onboard`]): built on
+    /// first use from the modules above (shared tensors, no copy) and what
+    /// every forward runs. Reset by [`Self::quantize_linears`].
+    pub graph: std::sync::OnceLock<crate::onboard::Graph>,
 }
 
 fn build(cfg: &Qwen3Config, device: &Device) -> Qwen3 {
@@ -387,6 +391,7 @@ pub fn load_from_dir(dir: &Path, device: &Device) -> Result<LoadedQwen3, ImportE
         model,
         config,
         tokenizer_config,
+        graph: std::sync::OnceLock::new(),
     })
 }
 
@@ -508,7 +513,42 @@ pub fn load_from_gguf(path: &Path, device: &Device) -> Result<LoadedQwen3, Impor
         model,
         config,
         tokenizer_config: None,
+        graph: std::sync::OnceLock::new(),
     })
+}
+
+impl LoadedQwen3 {
+    /// The onboarded graph every forward runs (built on first use).
+    pub fn onboarded(&self) -> &crate::onboard::Graph {
+        self.graph.get_or_init(|| crate::onboard::ingest::qwen3(self))
+    }
+
+    /// Re-quantize every eligible linear weight (attention, FFN, untied
+    /// head; never the embedding) to `policy`, in place — the packed
+    /// GEMV/GEMM path of [`crate::nn::linear`] then reads the stored
+    /// nibbles. A float policy leaves the model as loaded.
+    pub fn quantize_linears(&mut self, policy: crate::quant::QuantPolicy) {
+        self.graph = std::sync::OnceLock::new();
+        let q = |l: &mut Linear| {
+            let w = l.weight.val();
+            if policy.eligible(&w.dims()) {
+                l.weight = burn::module::Param::from_tensor(crate::quant::quantize_weight(policy, w));
+            }
+        };
+        for layer in &mut self.model.layers {
+            let a = &mut layer.self_attn;
+            for l in [&mut a.q_proj, &mut a.k_proj, &mut a.v_proj, &mut a.o_proj] {
+                q(l);
+            }
+            let m = &mut layer.mlp;
+            for l in [&mut m.gate_proj, &mut m.up_proj, &mut m.down_proj] {
+                q(l);
+            }
+        }
+        if let Some(h) = &mut self.model.lm_head {
+            q(h);
+        }
+    }
 }
 
 impl CausalLm for LoadedQwen3 {
@@ -529,19 +569,7 @@ impl CausalLm for LoadedQwen3 {
         cache: &mut Self::Cache,
         device: &Device,
     ) -> Tensor<2> {
-        let cfg = &self.config;
-        let x = trunk(&self.model, cfg, new_ids, past, cache, device);
-        let last = super::logit_rows(x, cfg.hidden_size);
-        debug_assert!(
-            self.model.lm_head.is_some() != cfg.tie_word_embeddings,
-            "lm_head presence must match the config's tie flag"
-        );
-        if let Some(head) = &self.model.lm_head {
-            crate::nn::linear2(head, last) // [1, vocab]
-        } else {
-            let w = self.model.embed_tokens.weight.val(); // [vocab, hidden]
-            last.matmul(w.swap_dims(0, 1)) // [1, vocab]
-        }
+        crate::onboard::run::forward_kv(self.onboarded(), new_ids, past, cache, device)
     }
 }
 
@@ -812,6 +840,7 @@ pub(crate) fn toy_for_tests(device: &Device) -> LoadedQwen3 {
         model: build(&config, device),
         config,
         tokenizer_config: None,
+        graph: std::sync::OnceLock::new(),
     }
 }
 
@@ -987,6 +1016,7 @@ mod tests {
             model: build(&cfg, &device),
             config: cfg,
             tokenizer_config: None,
+            graph: std::sync::OnceLock::new(),
         };
 
         let prompt: Vec<u32> = vec![3, 14, 15, 9, 26];
@@ -1022,6 +1052,7 @@ mod tests {
             model: build(&cfg, &device),
             config: cfg,
             tokenizer_config: None,
+            graph: std::sync::OnceLock::new(),
         };
         assert!(loaded.model.lm_head.is_some());
         let mut cache = loaded.new_cache();
@@ -1142,6 +1173,7 @@ mod tests {
                 model: build(&cfg, &device),
                 config: cfg,
                 tokenizer_config: None,
+                graph: std::sync::OnceLock::new(),
             };
             let ids = [5u32, 9, 3, 33];
             let mut cache = loaded.new_cache();
@@ -1220,6 +1252,7 @@ mod tests {
             model: build(&cfg, &device),
             config: cfg,
             tokenizer_config: None,
+            graph: std::sync::OnceLock::new(),
         };
         let out = loaded
             .greedy_generate(&[1, 2, 3], 4, &device)

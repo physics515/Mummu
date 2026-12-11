@@ -39,11 +39,14 @@ pub struct Onboarded {
 pub struct Options {
     /// Offer the dense→MoE split to [`crate::auto`].
     pub dense_moe: bool,
+    /// Re-quantize the linear weights at load (Q4 = the packed GEMV/GEMM
+    /// path); `Off` keeps the loader's f32.
+    pub quant: crate::quant::QuantPolicy,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { dense_moe: true }
+        Self { dense_moe: true, quant: crate::quant::QuantPolicy::Q4 }
     }
 }
 
@@ -56,8 +59,16 @@ pub fn onboard_gguf(path: &Path, device: &Device, opts: Options) -> Result<Onboa
     let f = crate::gguf::GgufFile::open(path).map_err(|e| e.to_string())?;
     let tokenizer = crate::tokenizer::tokenizer_from_gguf(&f).ok();
     let mut graph = match f.architecture() {
-        Some("qwen2") => ingest::qwen2(&crate::models::qwen2::load_from_gguf(path, device).map_err(|e| e.to_string())?),
-        Some("qwen3") => ingest::qwen3(&crate::models::qwen3::load_from_gguf(path, device).map_err(|e| e.to_string())?),
+        Some("qwen2") => {
+            let mut m = crate::models::qwen2::load_from_gguf(path, device).map_err(|e| e.to_string())?;
+            m.quantize_linears(opts.quant);
+            ingest::qwen2(&m)
+        }
+        Some("qwen3") => {
+            let mut m = crate::models::qwen3::load_from_gguf(path, device).map_err(|e| e.to_string())?;
+            m.quantize_linears(opts.quant);
+            ingest::qwen3(&m)
+        }
         other => return Err(format!("onboard: architecture {other:?} not onboarded yet")),
     };
     drop(f);

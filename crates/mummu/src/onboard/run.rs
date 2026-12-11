@@ -248,3 +248,22 @@ impl CausalLm for Graph {
         self.eos.contains(&id)
     }
 }
+
+/// [`CausalLm::forward`] of `g` over a plain per-layer KV cache (a decoder
+/// whose only state is attention): the cache type the migrated families
+/// keep, so static capture, batching and serve stay untouched. The entries
+/// are moved in and back out — no copy.
+///
+/// # Panics
+/// `g` has non-KV state, or `cache` does not hold one entry per state.
+pub fn forward_kv(g: &Graph, ids: &[u32], past: usize, cache: &mut Vec<LayerKv>, device: &Device) -> Tensor<2> {
+    assert!(g.state.iter().all(|k| *k == StateKind::Kv), "forward_kv: graph has non-KV state");
+    assert_eq!(cache.len(), g.state.len(), "forward_kv: cache has {} layers, graph {}", cache.len(), g.state.len());
+    let mut gc = GraphCache { states: cache.drain(..).map(NodeState::Kv).collect() };
+    let out = g.forward(ids, past, &mut gc, device);
+    cache.extend(gc.states.into_iter().map(|s| match s {
+        NodeState::Kv(kv) => kv,
+        _ => unreachable!("checked above"),
+    }));
+    out
+}

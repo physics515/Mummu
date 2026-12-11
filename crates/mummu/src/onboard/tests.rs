@@ -39,13 +39,82 @@ fn parity<A: CausalLm, B: CausalLm>(old: &A, new: &B) {
     assert_eq!(ga, gb, "greedy sequences differ");
 }
 
+/// The deleted hand-written qwen2/qwen3 forward, kept as the parity
+/// reference: embed, N x {norm, attn, +, norm, `SwiGLU`, +}, norm, head.
+struct Reference<'a> {
+    embed: &'a burn::nn::Embedding,
+    layers: Vec<(&'a burn::nn::RmsNorm, &'a crate::nn::GqaAttention, &'a burn::nn::RmsNorm, &'a crate::nn::SwiGluMlp)>,
+    norm: &'a burn::nn::RmsNorm,
+    head: Option<&'a burn::nn::Linear>,
+    shape: crate::nn::HeadShape,
+    theta: f32,
+    hidden: usize,
+}
+
+macro_rules! reference {
+    ($m:expr) => {{
+        let m = $m;
+        Reference {
+            embed: &m.model.embed_tokens,
+            layers: m
+                .model
+                .layers
+                .iter()
+                .map(|l| (&l.input_layernorm, &l.self_attn, &l.post_attention_layernorm, &l.mlp))
+                .collect(),
+            norm: &m.model.norm,
+            head: m.model.lm_head.as_ref(),
+            shape: crate::nn::HeadShape {
+                num_heads: m.config.num_attention_heads,
+                num_kv_heads: m.config.num_key_value_heads,
+                head_dim: m.config.head_dim,
+            },
+            theta: m.config.rope_theta,
+            hidden: m.config.hidden_size,
+        }
+    }};
+}
+
+impl CausalLm for Reference<'_> {
+    type Cache = Vec<crate::nn::LayerKv>;
+    fn new_cache(&self) -> Self::Cache {
+        vec![None; self.layers.len()]
+    }
+    fn is_eos(&self, _id: u32) -> bool {
+        false
+    }
+    fn forward(&self, ids: &[u32], past: usize, cache: &mut Self::Cache, device: &burn::tensor::Device) -> Tensor<2> {
+        use burn::tensor::{Int, TensorData};
+        let t = ids.len();
+        let ids32: Vec<i32> = ids.iter().map(|&i| i32::try_from(i).unwrap()).collect();
+        let input = Tensor::<1, Int>::from_data(TensorData::new(ids32, [t]), (device, crate::backend::int_dtype(device)))
+            .reshape([1, t]);
+        let mut x = self.embed.forward(input);
+        let (cos, sin) = crate::nn::rope_tables(t, past, self.shape.head_dim, self.theta, device);
+        let mask = (t > 1).then(|| crate::nn::causal_mask(t, past, device));
+        for ((n1, attn, n2, mlp), kv) in self.layers.iter().zip(cache.iter_mut()) {
+            let h = attn.forward(n1.forward(x.clone()), self.shape, &cos, &sin, mask.as_ref(), kv);
+            x = x.add(h);
+            let h2 = n2.forward(x.clone());
+            x = x.add(mlp.forward(h2));
+        }
+        let last = crate::models::logit_rows(self.norm.forward(x), self.hidden);
+        match self.head {
+            Some(h) => crate::nn::linear2(h, last),
+            None => last.matmul(self.embed.weight.val().swap_dims(0, 1)),
+        }
+    }
+}
+
 #[test]
 fn qwen2_graph_matches_the_hand_written_forward() {
     let device = crate::backend::cpu_device();
     let m = crate::models::qwen2::toy_for_tests(32, &device);
     let g = super::ingest::qwen2(&m);
     assert_eq!(g.state, vec![StateKind::Kv; 2]);
-    parity(&m, &g);
+    parity(&reference!(&m), &g);
+    // The migrated model runs the same graph.
+    parity(&reference!(&m), &m);
 }
 
 #[test]
@@ -53,7 +122,8 @@ fn qwen3_graph_matches_the_hand_written_forward() {
     let device = crate::backend::cpu_device();
     let m = crate::models::qwen3::toy_for_tests(&device);
     let g = super::ingest::qwen3(&m);
-    parity(&m, &g);
+    parity(&reference!(&m), &g);
+    parity(&reference!(&m), &m);
 }
 
 #[test]
@@ -94,7 +164,7 @@ fn dense_moe_split_is_exact_with_every_cluster_and_settles() {
     assert_eq!(pool.experts_per_layer(), 4);
     let (_, set) = super::moe::knob(&g, std::sync::Arc::clone(&pool));
     set(1); // every cluster: exact
-    parity(&m, &g);
+    parity(&reference!(&m), &g);
     // A lossy keep-fraction still runs and changes something.
     set(super::moe::knob(&g, pool).0.settings - 1);
     let mut c = g.new_cache();
@@ -107,7 +177,7 @@ fn dense_moe_split_is_exact_with_every_cluster_and_settles() {
             assert!(matches!(n.origin, Origin::Partitioned { .. }));
         }
     }
-    parity(&m, &g);
+    parity(&reference!(&m), &g);
     // Settling on dense drops the clusters instead.
     let mut g = super::ingest::qwen2(&m);
     super::moe::partition(&mut g, "", 4, &device).unwrap();
