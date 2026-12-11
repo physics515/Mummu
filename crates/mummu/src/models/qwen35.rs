@@ -474,6 +474,8 @@ pub struct LoadedQwen35 {
     /// per trunk layer. `None` = every cluster is permanently resident (the
     /// tier design), so there is nothing to stage.
     pub ffn_plan: Option<std::sync::Arc<crate::workingset::Plan>>,
+    /// The onboarded graph (plain checkpoints; built on first use).
+    pub graph: std::sync::OnceLock<crate::onboard::Graph>,
 }
 
 fn build(cfg: &Qwen35Config, device: &Device, untied_head: bool) -> Qwen35 {
@@ -657,6 +659,7 @@ pub fn load_from_gguf_quantized(
         ffn_pool: None,
         ffn_skip_tau: 0.0,
         ffn_plan: None,
+        graph: std::sync::OnceLock::new(),
     })
 }
 
@@ -1233,6 +1236,7 @@ pub fn load_from_pack_layered(
         ffn_pool: None,
         ffn_skip_tau: 0.0,
         ffn_plan: None,
+        graph: std::sync::OnceLock::new(),
     })
 }
 
@@ -1584,6 +1588,7 @@ fn load_from_pack_inner(
         ffn_pool: None,
         ffn_skip_tau: 0.0,
         ffn_plan: None,
+        graph: std::sync::OnceLock::new(),
     })
 }
 
@@ -1613,6 +1618,9 @@ impl CausalLm for LoadedQwen35 {
         cache: &mut Self::Cache,
         device: &Device,
     ) -> Tensor<2> {
+        if let Some(g) = self.plain_graph() {
+            return crate::onboard::run::forward_mapped(g, new_ids, past, cache, device, hybrid_into, hybrid_back);
+        }
         self.forward_impl(new_ids, past, cache, device, true)
             .expect("forward_impl returns logits when need_logits is true")
     }
@@ -1628,7 +1636,35 @@ impl CausalLm for LoadedQwen35 {
     }
 }
 
+fn hybrid_into(c: Qwen35Kv) -> crate::onboard::NodeState {
+    match c {
+        Qwen35Kv::Attn(kv) => crate::onboard::NodeState::Kv(kv),
+        Qwen35Kv::Delta(d) => crate::onboard::NodeState::Delta(d),
+    }
+}
+
+fn hybrid_back(n: crate::onboard::NodeState) -> Qwen35Kv {
+    match n {
+        crate::onboard::NodeState::Kv(kv) => Qwen35Kv::Attn(kv),
+        crate::onboard::NodeState::Delta(d) => Qwen35Kv::Delta(d),
+        crate::onboard::NodeState::Conv(_) => unreachable!("qwen35 has no conv layers"),
+    }
+}
+
 impl LoadedQwen35 {
+    /// The onboarded graph, when this is a plain checkpoint: no Hadamard
+    /// folds, no remote FFN pool / working-set plan, every layer on one
+    /// device. Those variants still run the private forward below.
+    pub fn plain_graph(&self) -> Option<&crate::onboard::Graph> {
+        let dev = self.model.embed_tokens.weight.val().device();
+        let plain = self.config.hadamard.is_none()
+            && self.ffn_pool.is_none()
+            && self.ffn_plan.is_none()
+            && self.ffn_skip_tau <= 0.0
+            && self.model.layers.iter().all(|l| l.input_norm.gamma.val().device() == dev);
+        plain.then(|| self.graph.get_or_init(|| crate::onboard::ingest::qwen35(self)))
+    }
+
     /// The shared body of `forward` / `forward_advance`: runs the trunk,
     /// and computes the final norm + `lm_head` only when `need_logits` —
     /// a non-final prefill chunk advances every cache without paying the
@@ -2747,6 +2783,25 @@ mod tests {
             ffn_pool: None,
             ffn_skip_tau: 0.0,
             ffn_plan: None,
+            graph: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// The graph forward (every FFN converted to experts, keep-all) is
+    /// bit-identical to the private forward: prefill and decode.
+    #[test]
+    fn graph_forward_matches_private_forward() {
+        let m = toy_model();
+        let device = crate::backend::cpu_device();
+        assert!(m.plain_graph().is_some());
+        let v = |t: Tensor<2>| t.into_data().convert::<f32>().try_to_vec::<f32>().unwrap();
+        let (mut a, mut b) = (m.new_cache(), m.new_cache());
+        let prompt = [3u32, 17, 42, 9, 60];
+        let r = v(m.forward_impl(&prompt, 0, &mut a, &device, true).unwrap());
+        assert_eq!(r, v(m.forward(&prompt, 0, &mut b, &device)));
+        for (i, t) in [11u32, 5, 30].into_iter().enumerate() {
+            let r = v(m.forward_impl(&[t], 5 + i, &mut a, &device, true).unwrap());
+            assert_eq!(r, v(m.forward(&[t], 5 + i, &mut b, &device)), "decode step {i}");
         }
     }
 
@@ -2971,6 +3026,7 @@ mod tests {
             ffn_pool: None,
             ffn_skip_tau: 0.0,
             ffn_plan: None,
+            graph: std::sync::OnceLock::new(),
         };
         let spec = toy_fold_spec(&cfg, &["blk.1.attn_k.weight", "blk.2.attn_gate.weight"]);
 
@@ -3006,6 +3062,7 @@ mod tests {
             ffn_pool: None,
             ffn_skip_tau: 0.0,
             ffn_plan: None,
+            graph: std::sync::OnceLock::new(),
         };
 
         let ids: Vec<u32> = vec![3, 17, 42, 9, 60, 11];
@@ -3034,6 +3091,7 @@ mod tests {
             ffn_pool: None,
             ffn_skip_tau: 0.0,
             ffn_plan: None,
+            graph: std::sync::OnceLock::new(),
         };
         let c = step_logits(&bare, &ids, &device);
         let worst = a[0]
@@ -3378,6 +3436,7 @@ mod tests {
             ffn_pool: None,
             ffn_skip_tau: 0.0,
             ffn_plan: None,
+            graph: std::sync::OnceLock::new(),
         };
 
         let tensor = oracle_decode_steps(&sigmoid, false);
@@ -3446,6 +3505,7 @@ mod tests {
             ffn_pool: None,
             ffn_skip_tau: 0.0,
             ffn_plan: None,
+            graph: std::sync::OnceLock::new(),
         };
         let clamp = LoadedQwen35 {
             model: add.model.clone(),
@@ -3457,6 +3517,7 @@ mod tests {
             ffn_pool: None,
             ffn_skip_tau: 0.0,
             ffn_plan: None,
+            graph: std::sync::OnceLock::new(),
         };
 
         let tensor = oracle_decode_steps(&add, false);
@@ -3729,6 +3790,7 @@ mod tests {
             ffn_pool: None,
             ffn_skip_tau: 0.0,
             ffn_plan: None,
+            graph: std::sync::OnceLock::new(),
         };
         m.model.embed_tokens = m.model.embed_tokens.clone().to_device(&card);
         for layer in m.model.layers.iter_mut().take(2) {
