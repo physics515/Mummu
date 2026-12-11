@@ -1399,6 +1399,9 @@ impl crate::auto::QuantSite for Conv {
 }
 
 /// What the lines of `kokoro-sample-ids.txt` say, in order.
+/// Rows of `eval-speech.tsv` added to the tuning sample.
+const HARD_SAMPLE: [usize; 6] = [1, 11, 18, 22, 32, 40];
+
 pub const SAMPLE_TEXT: [&str; 6] = [
     "Your package was sent to the front porch this afternoon.",
     "Remind me to call the dentist before lunch on Friday.",
@@ -1421,13 +1424,25 @@ impl crate::auto::AutoModel for Kokoro {
             .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             .collect();
         let mut clips = Vec::new();
+        let mut texts: Vec<String> = SAMPLE_TEXT.iter().map(|t| (*t).to_string()).collect();
         for line in include_str!("kokoro-sample-ids.txt").lines() {
             let ids: Vec<u32> = line.split_whitespace().filter_map(|t| t.parse().ok()).collect();
             clips.push(self.synth(&ids, &style, 1.0, None).map_err(|e| e.to_string())?.pcm);
         }
-        // Judged sentence by sentence (worst case), by intelligibility when
-        // Whisper is available.
-        Ok(crate::auto::Output::Clips { clips, texts: SAMPLE_TEXT.iter().map(|t| (*t).to_string()).collect(), rate: SAMPLE_RATE })
+        // Plus hard items from the speech eval set (minimal pairs, a
+        // tongue-twister, rare names, numbers, near-homophones, a consonant
+        // cluster): the easy sentences alone let lossy settings through.
+        let hard: Vec<(&str, &str)> = include_str!("../eval-speech.tsv")
+            .lines()
+            .filter_map(|l| l.split_once('\t'))
+            .collect();
+        for i in HARD_SAMPLE {
+            let (text, ids) = hard[i];
+            let ids: Vec<u32> = ids.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+            clips.push(self.synth(&ids, &style, 1.0, None).map_err(|e| e.to_string())?.pcm);
+            texts.push(text.to_string());
+        }
+        Ok(crate::auto::Output::Clips { clips, texts, rate: SAMPLE_RATE })
     }
 
     /// Stride-1 convs of the decoder blocks (one group each) and of each
