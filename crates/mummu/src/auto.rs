@@ -7,6 +7,11 @@
 //! - int8 calibration for every [`QuantSite`] (per-channel activation maxima
 //!   recorded on the sample, used for SmoothQuant migration).
 //!
+//! - every lossy [`Knob`] (frame gating, conv channel experts, magnitude
+//!   thresholding, LSTM pruning / low rank, …): the fastest setting whose
+//!   sample output stays [`Output::acceptable`] against full precision, and
+//!   only when it is measurably faster than the exact setting.
+//!
 //! Results live in [`crate::persist`], so the first load pays for the tune
 //! and later loads read it. New models get every rule here by implementing
 //! the trait; a rule added here reaches every model that implements it.
@@ -26,6 +31,24 @@ pub trait QuantSite {
     fn calibration(&self) -> Option<Vec<f32>>;
     /// Back to full precision (keeps the calibration).
     fn release(&mut self);
+}
+
+/// A lossy shortcut with ordered settings: 0 is exact (off), higher levels
+/// are more aggressive (assumed monotone in quality loss). [`tune`] keeps
+/// the fastest acceptable level. `MUMMU_KNOB_<NAME>=level` forces one
+/// (name upper-cased, non-alphanumerics as `_`); `MUMMU_KNOBS=off` turns
+/// every knob off.
+pub trait Knob {
+    /// Stable name (cache key and env override).
+    fn name(&self) -> String;
+    /// Number of settings (≥ 1).
+    fn levels(&self) -> usize;
+    /// Switch to `level` (< [`Self::levels`]).
+    fn set(&mut self, level: usize);
+    /// What `level` means, for traces.
+    fn describe(&self, level: usize) -> String {
+        format!("level {level}")
+    }
 }
 
 /// A model's sample output, by kind: decides how [`tune`] judges whether an
@@ -150,6 +173,19 @@ pub trait AutoModel {
     fn quant_sites(&mut self) -> Vec<(usize, &mut dyn QuantSite)>;
     /// Run future work on `pool` (None: the caller's).
     fn set_pool(&mut self, pool: Option<Arc<rayon::ThreadPool>>);
+    /// Lossy knobs (default: none), in tuning order.
+    fn knobs(&mut self) -> Vec<Box<dyn Knob + '_>> {
+        Vec::new()
+    }
+    /// Gather what the knobs need (calibration statistics, clusterings,
+    /// routers) from a run of the sample, or restore it from `cached` (a
+    /// string this returned before). Returns the state to cache.
+    ///
+    /// # Errors
+    /// The model fails.
+    fn prepare_knobs(&mut self, _cached: Option<&str>) -> Result<Option<String>, String> {
+        Ok(None)
+    }
 }
 
 /// A content id for a weights file: its length plus a hash of its first and
@@ -184,7 +220,7 @@ pub fn tune<M: AutoModel>(m: &mut M, cpu: bool) -> Result<(), String> {
         return Ok(());
     }
     let key = format!("{}-{}", m.weights_id(), crate::persist::cpu_fingerprint());
-    calibrate(m, &format!("calib-{key}"))?;
+    let on = calibrate(m, &format!("calib-{key}"))?;
     let ranked = crate::backend::cpus_ranked();
     let all = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
     let tkey = format!("threads-{key}");
@@ -205,6 +241,119 @@ pub fn tune<M: AutoModel>(m: &mut M, cpu: bool) -> Result<(), String> {
         }
     };
     m.set_pool(Some(Arc::new(pool_of(&ranked, n)?)));
+    tune_knobs(m, &format!("knobs-v2-{key}"), &on)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct KnobCache {
+    state: Option<String>,
+    levels: Vec<(String, usize)>,
+}
+
+fn env_name(n: &str) -> String {
+    n.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' }).collect()
+}
+
+/// Best-of-two wall time of the sample.
+fn time_sample<M: AutoModel>(m: &M) -> Result<(f64, Output), String> {
+    let mut best = f64::MAX;
+    let mut out = None;
+    for _ in 0..2 {
+        let t = std::time::Instant::now();
+        let o = m.run_sample()?;
+        best = best.min(t.elapsed().as_secs_f64());
+        out = Some(o);
+    }
+    Ok((best, out.expect("ran")))
+}
+
+/// Pick each knob's level in order: the fastest whose output stays
+/// acceptable against full precision, if ≥ 3 % faster than the level before
+/// (else exact). Cached with the knobs' prepared state.
+fn tune_knobs<M: AutoModel>(m: &mut M, key: &str, on: &[bool]) -> Result<(), String> {
+    if std::env::var("MUMMU_KNOBS").is_ok_and(|v| v == "off" || v == "0") {
+        return Ok(());
+    }
+    let trace = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace");
+    let forced = |name: &str| -> Option<usize> {
+        std::env::var(format!("MUMMU_KNOB_{}", env_name(name))).ok()?.parse().ok()
+    };
+    let apply_forced = |m: &mut M| {
+        for mut k in m.knobs() {
+            if let Some(l) = forced(&k.name()) {
+                k.set(l.min(k.levels() - 1));
+                if trace {
+                    eprintln!("mummu::auto: knob {} forced to {}", k.name(), k.describe(l));
+                }
+            }
+        }
+    };
+    let cached = crate::persist::read(key).and_then(|s| serde_json::from_str::<KnobCache>(&s).ok());
+    if let Some(c) = cached {
+        m.prepare_knobs(c.state.as_deref())?;
+        for mut k in m.knobs() {
+            if let Some((_, l)) = c.levels.iter().find(|(n, _)| *n == k.name()) {
+                k.set((*l).min(k.levels() - 1));
+                if trace && *l > 0 {
+                    eprintln!("mummu::auto: knob {} at {} (cached)", k.name(), k.describe(*l));
+                }
+            }
+        }
+        apply_forced(m);
+        return Ok(());
+    }
+    let state = m.prepare_knobs(None)?;
+    if m.knobs().is_empty() {
+        return Ok(());
+    }
+    // Full-precision reference: the quality bar every knob is judged by.
+    for (_, s) in m.quant_sites() {
+        s.release();
+    }
+    let base = m.run_sample()?;
+    apply(m, on)?;
+    let (mut t_cur, out) = time_sample(m)?;
+    if trace {
+        eprintln!("mummu::auto: knobs off: {t_cur:.3}s, distance {:.3}", out.distance(&base));
+    }
+    let n = m.knobs().len();
+    let mut levels = Vec::with_capacity(n);
+    for i in 0..n {
+        let (name, count) = {
+            let ks = m.knobs();
+            (ks[i].name(), ks[i].levels())
+        };
+        let mut best = (t_cur, 0usize);
+        for l in 1..count {
+            m.knobs()[i].set(l);
+            let (t, o) = time_sample(m)?;
+            let d = o.distance(&base);
+            if trace {
+                let desc = m.knobs()[i].describe(l);
+                eprintln!("mummu::auto: knob {name} {desc}: {t:.3}s, distance {d:.3}");
+            }
+            if d > 1.0 {
+                break;
+            }
+            if t < best.0 {
+                best = (t, l);
+            }
+        }
+        let pick = if best.1 > 0 && best.0 < t_cur * 0.97 { best.1 } else { 0 };
+        m.knobs()[i].set(pick);
+        if pick > 0 {
+            t_cur = best.0;
+        }
+        if trace {
+            let desc = m.knobs()[i].describe(pick);
+            eprintln!("mummu::auto: knob {name} -> {desc}");
+        }
+        levels.push((name, pick));
+    }
+    if let Ok(j) = serde_json::to_string(&KnobCache { state, levels }) {
+        crate::persist::write(key, &j);
+    }
+    apply_forced(m);
     Ok(())
 }
 
@@ -224,10 +373,10 @@ fn apply<M: AutoModel>(m: &mut M, on: &[bool]) -> Result<(), String> {
 /// Calibrate every site on the sample, quantise, and if the output is no
 /// longer acceptable drop (back to full precision) the group whose int8
 /// costs the most, until it is. Cached with the calibration.
-fn calibrate<M: AutoModel>(m: &mut M, key: &str) -> Result<(), String> {
+fn calibrate<M: AutoModel>(m: &mut M, key: &str) -> Result<Vec<bool>, String> {
     let n = m.quant_sites().len();
     if n == 0 {
-        return Ok(());
+        return Ok(Vec::new());
     }
     if let Some(c) = crate::persist::read(key)
         .and_then(|s| serde_json::from_str::<Calib>(&s).ok())
@@ -236,7 +385,8 @@ fn calibrate<M: AutoModel>(m: &mut M, key: &str) -> Result<(), String> {
         for ((_, s), a) in m.quant_sites().into_iter().zip(c.amax) {
             s.quantise(a)?;
         }
-        return apply(m, &c.on);
+        apply(m, &c.on)?;
+        return Ok(c.on);
     }
     m.quant_sites().into_iter().for_each(|(_, s)| s.begin_calibration());
     let base = m.run_sample()?; // full precision while recording
@@ -276,10 +426,10 @@ fn calibrate<M: AutoModel>(m: &mut M, key: &str) -> Result<(), String> {
     }
     apply(m, &on)?;
     let amax = m.quant_sites().iter().map(|(_, s)| s.calibration()).collect();
-    if let Ok(j) = serde_json::to_string(&Calib { amax, on }) {
+    if let Ok(j) = serde_json::to_string(&Calib { amax, on: on.clone() }) {
         crate::persist::write(key, &j);
     }
-    Ok(())
+    Ok(on)
 }
 
 /// Is the machine loaded enough to skew timings (1-minute load average
