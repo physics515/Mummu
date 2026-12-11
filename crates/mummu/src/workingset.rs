@@ -285,6 +285,154 @@ pub fn schedule(demands: &[LayerDemand], budget: &Budget) -> Plan {
     }
 }
 
+/// Tokens of context the live generation holds — what the KV cache has
+/// actually grown to. Set by the decode driver every step
+/// ([`crate::decode::speculative_loop`]); read by every [`ElasticBudget`].
+static CONTEXT_TOKENS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Record that the live generation's KV cache now spans `tokens` positions.
+pub fn note_context(tokens: usize) {
+    CONTEXT_TOKENS.store(tokens, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The context the live generation holds (see [`note_context`]).
+#[must_use]
+pub fn context_tokens() -> usize {
+    CONTEXT_TOKENS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Positions of KV growth the loan keeps clear ahead of the context, so a
+/// returned slot is free before the cache needs it rather than after.
+pub const KV_LOAN_HEADROOM_TOKENS: usize = 256;
+
+/// **KV-elastic expert budget.** A device plan reserves the KV cache for the
+/// whole context window, but a generation starts with almost none of it
+/// used. The expert cache borrows that not-yet-used reservation — more
+/// resident experts, fewer host overflows — and hands slots back, coldest
+/// first, as the context grows into it.
+///
+/// `base` is the working set's own budget (KV reservation excluded); the
+/// loan is `kv_reserve_bytes - kv_bytes_per_token * (context + headroom)`.
+#[derive(Debug, Clone)]
+pub struct ElasticBudget {
+    pub base: Budget,
+    /// Device bytes reserved for the KV cache at full context.
+    pub kv_reserve_bytes: u64,
+    /// KV bytes one token of context costs (all layers, K and V).
+    pub kv_bytes_per_token: u64,
+    /// Decayed use counts per unit: who is cold when slots go back.
+    heat: HashMap<UnitId, f64>,
+}
+
+impl ElasticBudget {
+    #[must_use]
+    pub fn new(base: Budget, kv_reserve_bytes: u64, kv_bytes_per_token: u64) -> Self {
+        Self {
+            base,
+            kv_reserve_bytes,
+            kv_bytes_per_token,
+            heat: HashMap::new(),
+        }
+    }
+
+    /// KV reservation not yet needed at `context` tokens.
+    #[must_use]
+    pub fn lendable_bytes(&self, context: usize) -> u64 {
+        let need = self
+            .kv_bytes_per_token
+            .saturating_mul((context.saturating_add(KV_LOAN_HEADROOM_TOKENS)) as u64);
+        self.kv_reserve_bytes.saturating_sub(need)
+    }
+
+    /// The working-set budget at `context` tokens: base plus the loan.
+    #[must_use]
+    pub fn budget_at(&self, context: usize) -> Budget {
+        Budget {
+            device_bytes: self.base.device_bytes.saturating_add(self.lendable_bytes(context)),
+            ..self.base.clone()
+        }
+    }
+
+    /// Units the cache may hold at `context` tokens.
+    #[must_use]
+    pub fn capacity_at(&self, context: usize) -> usize {
+        self.budget_at(context).capacity()
+    }
+
+    /// Count a pass's uses (older uses decay, so heat follows the routing).
+    pub fn note_use(&mut self, units: &[UnitId]) {
+        for h in self.heat.values_mut() {
+            *h *= 0.99;
+        }
+        for &u in units {
+            *self.heat.entry(u).or_insert(0.0) += 1.0;
+        }
+    }
+
+    /// The units to give back so `resident` fits the budget at `context`:
+    /// coldest first (ties: highest id, so it is reproducible).
+    #[must_use]
+    pub fn hand_back(&self, context: usize, resident: &[UnitId]) -> Vec<UnitId> {
+        let cap = self.capacity_at(context);
+        if resident.len() <= cap {
+            return Vec::new();
+        }
+        let mut by_heat: Vec<UnitId> = resident.to_vec();
+        let heat = |u: &UnitId| self.heat.get(u).copied().unwrap_or(0.0);
+        by_heat.sort_by(|a, b| heat(a).total_cmp(&heat(b)).then(b.cmp(a)));
+        by_heat.truncate(resident.len() - cap);
+        by_heat
+    }
+
+    /// One layer's schedule, fitted to the budget at `context`: uses are
+    /// counted, prefetch beyond the capacity is dropped (it would overflow
+    /// to the host anyway), and if the context has grown into the loan the
+    /// coldest `resident` units are added to `evict`.
+    #[must_use]
+    pub fn fit(&mut self, context: usize, sched: &LayerSchedule, resident: &[UnitId]) -> LayerSchedule {
+        self.note_use(&sched.on_device);
+        let mut out = sched.clone();
+        let staying: Vec<UnitId> = resident.iter().copied().filter(|u| !out.evict.contains(u)).collect();
+        let cap = self.capacity_at(context);
+        let room = cap.saturating_sub(staying.len());
+        out.prefetch.truncate(room);
+        let mut held = staying;
+        held.extend(out.prefetch.iter().copied());
+        for u in self.hand_back(context, &held) {
+            out.prefetch.retain(|p| *p != u);
+            if !out.evict.contains(&u) && resident.contains(&u) {
+                out.evict.push(u);
+            }
+        }
+        out
+    }
+}
+
+/// The process's KV loan, when a device plan registered one
+/// ([`lend_kv_reserve`]). One working set per process, like the device.
+static LOAN: std::sync::Mutex<Option<ElasticBudget>> = std::sync::Mutex::new(None);
+
+/// Let the expert cache borrow the KV reservation (`kv_reserve_bytes` at
+/// full context, `kv_bytes_per_token` per token) on top of `base`. From
+/// here on every [`crate::nn::ExpertPool::apply_schedule`] is fitted to the
+/// loan at the live context ([`context_tokens`]) — no further calls.
+pub fn lend_kv_reserve(base: Budget, kv_reserve_bytes: u64, kv_bytes_per_token: u64) {
+    *LOAN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some(ElasticBudget::new(base, kv_reserve_bytes, kv_bytes_per_token));
+}
+
+/// `sched` fitted to the registered loan at the live context (unchanged
+/// when there is none: `None`). `resident` lists the layer's staged units;
+/// it is only asked for when a loan exists.
+#[must_use]
+pub fn fit_to_loan(
+    sched: &LayerSchedule,
+    resident: impl FnOnce() -> Vec<UnitId>,
+) -> Option<LayerSchedule> {
+    let mut loan = LOAN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    loan.as_mut().map(|l| l.fit(context_tokens(), sched, &resident()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,6 +554,47 @@ mod tests {
             "a routed workload with a hot core should mostly hit: {}",
             plan.hit_rate
         );
+    }
+
+    #[test]
+    fn the_expert_cache_borrows_unused_kv_and_hands_it_back_coldest_first() {
+        // Base: 4 units of 1 MB. KV reserve: 8 MB at full context, 1 KB/token.
+        let unit = 1_000_000u64;
+        let mut e = ElasticBudget::new(budget(4, 2), 8 * unit, 1_000);
+        // Empty context: the loan (8 MB - 256 tokens of headroom) adds 7 units.
+        assert_eq!(e.capacity_at(0), 4 + 7);
+        // Context grows: the loan shrinks to nothing.
+        assert_eq!(e.capacity_at(4_000), 4 + 3);
+        assert_eq!(e.capacity_at(8_000), 4);
+        assert_eq!(e.capacity_at(1_000_000), 4, "never below the base budget");
+
+        // 11 resident at an empty context; units 0..4 hot, the rest cold.
+        let resident: Vec<UnitId> = (0..11).collect();
+        for _ in 0..10 {
+            e.note_use(&[0, 1, 2, 3]);
+        }
+        e.note_use(&[10]);
+        assert!(e.hand_back(0, &resident).is_empty(), "fits while the context is empty");
+        let back = e.hand_back(8_000, &resident);
+        assert_eq!(back.len(), 7, "{back:?}");
+        assert!(back.iter().all(|u| ![0, 1, 2, 3].contains(u)), "hot units stay: {back:?}");
+        assert!(!back[..6].contains(&10), "the recently used cold unit goes last: {back:?}");
+
+        // A schedule fitted at a grown context evicts and stops prefetching.
+        let sched = LayerSchedule {
+            layer: 0,
+            on_device: vec![0, 1],
+            overflow: vec![],
+            prefetch: vec![11, 12],
+            evict: vec![],
+        };
+        let fitted = e.fit(8_000, &sched, &resident);
+        assert!(fitted.prefetch.is_empty(), "{fitted:?}");
+        assert_eq!(fitted.evict.len(), 7, "{fitted:?}");
+        // And with room, prefetch passes through untouched.
+        let fitted = e.fit(0, &sched, &[0, 1]);
+        assert_eq!(fitted.prefetch, vec![11, 12]);
+        assert!(fitted.evict.is_empty());
     }
 
     #[test]

@@ -625,7 +625,7 @@ impl CausalLm for LoadedLfm2 {
             x = x.add(layer.feed_forward.forward(h2));
         }
         let x = self.model.embedding_norm.forward(x);
-        let last = x.narrow(1, t - 1, 1).reshape([1, cfg.hidden_size]);
+        let last = super::logit_rows(x, cfg.hidden_size);
         let w = self.model.embed_tokens.weight.val(); // tied lm-head
         last.matmul(w.swap_dims(0, 1))
     }
@@ -634,6 +634,19 @@ impl CausalLm for LoadedLfm2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Speculative decoding through the shared driver equals plain greedy
+    /// (conv state: snapshot rollback).
+    #[test]
+    fn speculative_greedy_equals_plain_greedy() {
+        let device = crate::backend::cpu_device();
+        let cfg = toy_config_without_eos();
+        let m = LoadedLfm2 { model: build(&cfg, &device), config: cfg, tokenizer_config: None };
+        crate::decode::spec_check::rollback_exact(&m);
+        let (drafted, kept) = crate::decode::spec_check::greedy_identical(&m, 40);
+        assert!(drafted > 0, "prompt lookup must have drafted");
+        eprintln!("lfm2 toy: drafted {drafted}, kept {kept}");
+    }
 
     /// A 3-layer toy hybrid: conv, attention, conv.
     fn toy_config() -> Lfm2Config {

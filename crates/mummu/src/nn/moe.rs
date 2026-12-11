@@ -913,6 +913,15 @@ impl ExpertPool {
         sched: &crate::workingset::LayerSchedule,
         device: &Device,
     ) {
+        // KV-elastic budget: fitted to the live context when a loan is
+        // registered (see `workingset::lend_kv_reserve`).
+        let fitted = crate::workingset::fit_to_loan(sched, || {
+            (0..self.row_len(layer))
+                .filter(|&e| self.get(layer, e).is_staged())
+                .map(|e| self.flat(layer, e))
+                .collect()
+        });
+        let sched = fitted.as_ref().unwrap_or(sched);
         for &u in &sched.evict {
             if let Some(e) = self.unit(layer, u) {
                 e.evict();

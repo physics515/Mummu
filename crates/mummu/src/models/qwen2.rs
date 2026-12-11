@@ -509,7 +509,7 @@ impl CausalLm for LoadedQwen2 {
         }
         let x = self.model.norm.forward(x);
 
-        let last = x.narrow(1, t - 1, 1).reshape([1, cfg.hidden_size]);
+        let last = super::logit_rows(x, cfg.hidden_size);
         debug_assert!(
             self.model.lm_head.is_some() != cfg.tie_word_embeddings,
             "lm_head presence must match the config's tie flag"
@@ -528,6 +528,19 @@ impl CausalLm for LoadedQwen2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Speculative decoding through the shared driver equals plain greedy
+    /// (KV truncation rollback).
+    #[test]
+    fn speculative_greedy_equals_plain_greedy() {
+        let device = crate::backend::cpu_device();
+        let cfg = toy_config_without_eos();
+        let m = LoadedQwen2 { model: build(&cfg, &device), config: cfg, tokenizer_config: None };
+        crate::decode::spec_check::rollback_exact(&m);
+        let (drafted, kept) = crate::decode::spec_check::greedy_identical(&m, 40);
+        assert!(drafted > 0, "prompt lookup must have drafted");
+        eprintln!("qwen2 toy: drafted {drafted}, kept {kept}");
+    }
 
     /// A synthetic 2-layer toy config: everything runs without real weights.
     fn toy_config() -> Qwen2Config {
