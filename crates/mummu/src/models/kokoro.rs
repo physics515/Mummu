@@ -37,6 +37,7 @@ use std::f32::consts::PI;
 use std::path::Path;
 
 use burn::tensor::module::{conv_transpose1d, conv1d};
+use crate::flex::conv_i8::Moments;
 use burn::tensor::ops::{ConvOptions, ConvTransposeOptions};
 use burn::tensor::{Device, FloatDType, Int, Tensor, TensorData, activation};
 
@@ -639,65 +640,19 @@ fn from_tm(x: &[f32], c: usize, t: usize) -> Vec<f32> {
     y
 }
 
-/// Per-channel mean and biased variance of a time-major `[t][c]` buffer
-/// (row stride `stride`): two-pass inside 256-row chunks, chunks merged in
-/// f64 (Chan et al.).
-fn channel_stats(x: &[f32], c: usize, stride: usize, t: usize) -> (Vec<f64>, Vec<f64>) {
-    use rayon::prelude::*;
-    const R: usize = 256;
-    let parts: Vec<(f64, Vec<f64>, Vec<f64>)> = (0..t.div_ceil(R))
-        .into_par_iter()
-        .map(|b| {
-            let rows = b * R..(b * R + R).min(t);
-            let n = rows.len();
-            let mut sum = vec![0.0f32; c];
-            for r in rows.clone() {
-                sum.iter_mut()
-                    .zip(&x[r * stride..r * stride + c])
-                    .for_each(|(s, v)| *s += v);
-            }
-            let mean: Vec<f32> = sum.iter().map(|s| s / n as f32).collect();
-            let mut m2 = vec![0.0f32; c];
-            for r in rows {
-                m2.iter_mut()
-                    .zip(&x[r * stride..r * stride + c])
-                    .zip(&mean)
-                    .for_each(|((m, v), mu)| *m += (v - mu) * (v - mu));
-            }
-            (
-                n as f64,
-                mean.into_iter().map(f64::from).collect(),
-                m2.into_iter().map(f64::from).collect(),
-            )
-        })
-        .collect();
-    let (mut n, mut mean, mut m2) = (0.0f64, vec![0.0f64; c], vec![0.0f64; c]);
-    for (nb, mb, m2b) in parts {
-        let tot = n + nb;
-        for ch in 0..c {
-            let d = mb[ch] - mean[ch];
-            mean[ch] += d * nb / tot;
-            m2[ch] += m2b[ch] + d * d * n * nb / tot;
-        }
-        n = tot;
-    }
-    let var = m2.into_iter().map(|m| m / n).collect();
-    (mean, var)
-}
-
-/// `snake(adain(x))` of a time-major `[t][c]` buffer (row stride `stride`),
-/// quantised straight into `q`'s input rows: one pass for the statistics,
-/// one fused pass for affine + Snake + quantisation.
+/// `snake(adain(x))` of a time-major `[t][c]` buffer (row stride `stride`)
+/// with moments `st`, quantised straight into `q`'s input rows in one pass.
 fn snake_quant(
     q: &crate::flex::conv_i8::QConv1d,
     x: &[f32],
     stride: usize,
     t: usize,
+    st: &Moments,
     (g, b): (&[f32], &[f32]),
     alpha: &[f32],
 ) -> (Vec<i8>, Vec<f32>) {
     let c = q.ci();
-    let (mean, var) = channel_stats(x, c, stride, t);
+    let (mean, var) = (&st.mean, st.var());
     let scale: Vec<f32> = (0..c)
         .map(|ch| (1.0 + g[ch]) / ((var[ch] as f32) + 1e-5).sqrt())
         .collect();
@@ -762,12 +717,13 @@ impl AdaInResBlock1 {
         Ok(())
     }
 
-    /// Int8 path on a time-major `[t][c]` host buffer: adain + Snake fused
-    /// with quantisation, convs on the int8 kernel, residual added in place.
-    fn fwd_tm(&self, x: &[f32], t: usize, s: &Tensor<2>) -> Vec<f32> {
-        use rayon::prelude::*;
+    /// Int8 path on a time-major `[t][c]` host buffer with moments `st`:
+    /// adain + Snake fused with quantisation, convs on the int8 kernel, the
+    /// residual and the next norm's moments in the conv epilogue.
+    fn fwd_tm(&self, x: &[f32], t: usize, st: &Moments, s: &Tensor<2>) -> Vec<f32> {
         let alpha = self.alpha_host.as_ref().expect("int8 block");
         let mut xh = x.to_vec();
+        let mut st = st.clone();
         let affine = |fc: &Lin| {
             let h = readback(fc.fwd(s.clone())).expect("style readback");
             let n = h.len() / 2;
@@ -779,20 +735,14 @@ impl AdaInResBlock1 {
                 self.convs2[j].int8.as_ref().expect("int8 conv"),
             );
             let c = q1.ci();
+            assert!(q2.co_padded() == c, "channels not a multiple of 8");
             let (g, b) = affine(&self.adain1[j]);
-            let (xq, xs) = snake_quant(q1, &xh, c, t, (&g, &b), &alpha[0][j]);
-            let y = q1.conv_tm(&xq, &xs, t);
+            let (xq, xs) = snake_quant(q1, &xh, c, t, &st, (&g, &b), &alpha[0][j]);
+            let mut y = vec![0.0f32; t * q1.co_padded()];
+            let st1 = q1.conv_into(&xq, &xs, t, &mut y, false);
             let (g, b) = affine(&self.adain2[j]);
-            let (xq, xs) = snake_quant(q2, &y, q1.co_padded(), t, (&g, &b), &alpha[1][j]);
-            let y = q2.conv_tm(&xq, &xs, t);
-            let cop = q2.co_padded();
-            xh.par_chunks_mut(c * 64)
-                .zip(y.par_chunks(cop * 64))
-                .for_each(|(xr, yr)| {
-                    for (a, b) in xr.chunks_mut(c).zip(yr.chunks(cop)) {
-                        a.iter_mut().zip(b).for_each(|(a, b)| *a += b);
-                    }
-                });
+            let (xq, xs) = snake_quant(q2, &y, q1.co_padded(), t, &st1, (&g, &b), &alpha[1][j]);
+            st = q2.conv_into(&xq, &xs, t, &mut xh, true);
         }
         xh
     }
@@ -802,7 +752,8 @@ impl AdaInResBlock1 {
         let device = x.device();
         let [_, c, t] = x.dims();
         let xh = to_tm(&readback(x).expect("resblock readback"), c, t);
-        upload_ct(&from_tm(&self.fwd_tm(&xh, t, s), c, t), c, t, &device)
+        let st = Moments::of_tm(&xh, c, c, t);
+        upload_ct(&from_tm(&self.fwd_tm(&xh, t, &st, s), c, t), c, t, &device)
     }
 
     fn fwd(&self, mut x: Tensor<3>, s: &Tensor<2>) -> Tensor<3> {
@@ -1182,9 +1133,11 @@ impl Generator {
                 // Int8: one readback, the three blocks on the host, one upload.
                 let [_, c, t] = x.dims();
                 let xh = to_tm(&readback(x).expect("resblock readback"), c, t);
+                // The three blocks read the same input: one moments pass.
+                let st = Moments::of_tm(&xh, c, c, t);
                 let mut acc = vec![0.0f32; c * t];
                 for j in 0..3 {
-                    let y = self.resblocks[3 * i + j].fwd_tm(&xh, t, s);
+                    let y = self.resblocks[3 * i + j].fwd_tm(&xh, t, &st, s);
                     acc.iter_mut().zip(&y).for_each(|(a, y)| *a += y);
                 }
                 acc.iter_mut().for_each(|a| *a /= 3.0);

@@ -208,17 +208,37 @@ impl QConv1d {
     /// columns are zero).
     #[must_use]
     pub fn conv_tm(&self, xq: &[i8], xs: &[f32], t: usize) -> Vec<f32> {
+        let mut y = vec![0.0f32; self.out_len(t) * self.co_padded()];
+        self.conv_into(xq, xs, t, &mut y, false);
+        y
+    }
+
+    /// [`Self::conv_tm`] into `out` (`[out_len(t)][co_padded]`), adding to it
+    /// when `accumulate` (a fused residual). Returns the per-channel moments
+    /// of what `out` then holds, gathered in the same pass (chunk-local
+    /// two-pass, chunks merged in f64), so a following norm needs no extra
+    /// read.
+    pub fn conv_into(
+        &self,
+        xq: &[i8],
+        xs: &[f32],
+        t: usize,
+        out: &mut [f32],
+        accumulate: bool,
+    ) -> Moments {
         let cip = self.cip;
         assert_eq!(xq.len(), (t + 2 * self.pad) * cip, "quantised shape");
         let n = self.out_len(t);
         let cop = self.co_padded();
-        let mut yt = vec![0.0f32; n * cop];
+        assert_eq!(out.len(), n * cop, "output shape");
         let kernel = pick_kernel();
-        yt.par_chunks_mut(cop * CHUNK)
+        let parts: Vec<Moments> = out
+            .par_chunks_mut(cop * CHUNK)
             .enumerate()
-            .for_each(|(b, out)| {
+            .map(|(b, dst)| {
                 let t0 = b * CHUNK;
-                let steps = out.len() / cop;
+                let steps = dst.len() / cop;
+                let mut acc = vec![0.0f32; dst.len()];
                 match kernel {
                     #[cfg(target_arch = "aarch64")]
                     Kernel::Mmla => {
@@ -227,23 +247,32 @@ impl QConv1d {
                             let tn = 8.min(steps - ts);
                             for o in (0..cop).step_by(8) {
                                 // SAFETY: dispatched only with FEAT_I8MM; the
-                                // indices stay inside `xq`, `xs`, `wp`, `out`.
+                                // indices stay inside `xq`, `xs`, `wp`, `acc`.
                                 unsafe {
-                                    neon::block_mmla(self, xq, xs, t0 + ts, tn, o, &mut out[ts * cop..]);
+                                    neon::block_mmla(self, xq, xs, t0 + ts, tn, o, &mut acc[ts * cop..]);
                                 }
                             }
                             ts += tn;
                         }
                     }
-                    Kernel::Dot4(dot) => self.chunk_dot4(dot, xq, xs, t0, steps, out),
+                    Kernel::Dot4(dot) => self.chunk_dot4(dot, xq, xs, t0, steps, &mut acc),
                 }
-                for row in out.chunks_mut(cop) {
-                    for ((v, s), bias) in row.iter_mut().zip(&self.w_scale).zip(&self.bias) {
-                        *v = bias + s * *v;
+                for (row, a) in dst.chunks_mut(cop).zip(acc.chunks(cop)) {
+                    let it = row
+                        .iter_mut()
+                        .zip(a)
+                        .zip(&self.w_scale)
+                        .zip(&self.bias);
+                    if accumulate {
+                        it.for_each(|(((v, a), s), b)| *v += b + s * a);
+                    } else {
+                        it.for_each(|(((v, a), s), b)| *v = b + s * a);
                     }
                 }
-            });
-        yt
+                Moments::of(dst, cop, self.co, steps)
+            })
+            .collect();
+        Moments::merge(parts, self.co)
     }
 
     fn chunk_dot4(&self, dot: Dot4, xq: &[i8], xs: &[f32], t0: usize, steps: usize, out: &mut [f32]) {
@@ -277,6 +306,88 @@ impl QConv1d {
             }
             ts += tn;
         }
+    }
+}
+
+/// Per-channel count, mean and sum of squared deviations (`m2`).
+#[derive(Clone, Debug, Default)]
+pub struct Moments {
+    /// Rows seen.
+    pub n: f64,
+    /// Per-channel mean.
+    pub mean: Vec<f64>,
+    /// Per-channel `Σ (x - mean)²`.
+    pub m2: Vec<f64>,
+}
+
+impl Moments {
+    /// Moments of the first `c` columns of `rows` time-major rows (stride
+    /// `stride`): two-pass in f32 (the rows are in cache), stored as f64.
+    #[must_use]
+    pub fn of(x: &[f32], stride: usize, c: usize, rows: usize) -> Self {
+        let mut sum = vec![0.0f32; c];
+        for r in 0..rows {
+            sum.iter_mut()
+                .zip(&x[r * stride..r * stride + c])
+                .for_each(|(s, v)| *s += v);
+        }
+        let mean: Vec<f32> = sum.iter().map(|s| s / rows as f32).collect();
+        let mut m2 = vec![0.0f32; c];
+        for r in 0..rows {
+            m2.iter_mut()
+                .zip(&x[r * stride..r * stride + c])
+                .zip(&mean)
+                .for_each(|((m, v), mu)| *m += (v - mu) * (v - mu));
+        }
+        Self {
+            n: rows as f64,
+            mean: mean.into_iter().map(f64::from).collect(),
+            m2: m2.into_iter().map(f64::from).collect(),
+        }
+    }
+
+    /// Moments of a whole time-major buffer, in parallel 256-row chunks.
+    #[must_use]
+    pub fn of_tm(x: &[f32], stride: usize, c: usize, t: usize) -> Self {
+        const R: usize = 256;
+        let parts = (0..t.div_ceil(R))
+            .into_par_iter()
+            .map(|b| {
+                let r0 = b * R;
+                let rows = R.min(t - r0);
+                Self::of(&x[r0 * stride..], stride, c, rows)
+            })
+            .collect();
+        Self::merge(parts, c)
+    }
+
+    /// Chan et al.'s pairwise merge, in order.
+    #[must_use]
+    pub fn merge(parts: Vec<Self>, c: usize) -> Self {
+        let mut m = Self {
+            n: 0.0,
+            mean: vec![0.0; c],
+            m2: vec![0.0; c],
+        };
+        for p in parts {
+            let tot = m.n + p.n;
+            if p.n == 0.0 {
+                continue;
+            }
+            for ch in 0..c {
+                let d = p.mean[ch] - m.mean[ch];
+                m.mean[ch] += d * p.n / tot;
+                m.m2[ch] += p.m2[ch] + d * d * m.n * p.n / tot;
+            }
+            m.n = tot;
+        }
+        m
+    }
+
+    /// Biased variance per channel.
+    #[must_use]
+    pub fn var(&self) -> Vec<f64> {
+        self.m2.iter().map(|m| m / self.n).collect()
     }
 }
 
