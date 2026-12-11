@@ -3,8 +3,8 @@
 //! `IDS.txt`: one sentence of phoneme ids per line (Tang's G2P output); the
 //! first line is the warm-up, the rest are timed — the same protocol as Tang's
 //! `kokoro_bench` (load, first-sentence latency, RTF = synth s / audio s).
-//! CPU threads: `RAYON_NUM_THREADS`; `KOKORO_FAST_CORES=N` instead pins N
-//! workers to the fastest cores (big.LITTLE).
+//! Precision, int8 calibration and threads are Mummu's own choice
+//! ([`Kokoro::load`] tunes once per machine and caches it).
 
 use std::path::Path;
 use std::time::Instant;
@@ -27,37 +27,14 @@ fn main() {
                 .collect()
         })
         .collect();
-    if let Some(n) = std::env::var("KOKORO_FAST_CORES").ok().and_then(|v| v.parse().ok()) {
-        let cpus = mummu::backend::use_fast_cores(n).expect("rayon pool");
-        eprintln!("pinned {n} workers to cpus {cpus:?}");
-    }
     let t0 = Instant::now();
     let device = if a[4] == "gpu" {
         mummu::backend::gpu_device()
     } else {
         mummu::backend::cpu_device()
     };
-    let mut model = Kokoro::load(Path::new(&a[1]), &device).expect("load");
-    let half = std::env::var_os("KOKORO_HALF").is_some();
-    model.set_half_vocoder(half);
-    let int8 = std::env::var_os("KOKORO_INT8").is_some();
-    model.set_int8_vocoder(int8).expect("int8");
+    let model = Kokoro::load(Path::new(&a[1]), &device).expect("load");
     let voice = read_voice(Path::new(&a[2])).expect("voice");
-    match std::env::var("KOKORO_INT8_DECODER").as_deref() {
-        // `cal=PATH`: calibrated on PATH's id lines (counted in load time).
-        Ok(v) if v.starts_with("cal=") => {
-            let cal: Vec<Vec<u32>> = std::fs::read_to_string(&v[4..])
-                .expect("calibration ids")
-                .lines()
-                .map(|l| l.split_whitespace().map(|t| t.parse().expect("id")).collect())
-                .collect();
-            model
-                .set_int8_decoder_calibrated(&cal, &voice)
-                .expect("int8 decoder (calibrated)");
-        }
-        Ok(_) => model.set_int8_decoder(true).expect("int8 decoder"),
-        Err(_) => {}
-    }
     let load = t0.elapsed().as_secs_f64();
     let t = Instant::now();
     let _ = model
@@ -115,15 +92,8 @@ fn main() {
         audio += secs;
     }
     println!(
-        "mummu {}{} speed {speed}: load {load:.2}s warm-up {warm:.2}s first {first:.2}s first-audio {first_audio:.2}s RTF {:.2} ({audio:.1}s audio) peak-rss {}",
+        "mummu {} speed {speed}: load {load:.2}s warm-up {warm:.2}s first {first:.2}s first-audio {first_audio:.2}s RTF {:.2} ({audio:.1}s audio) peak-rss {}",
         a[4],
-        if half {
-            " f16-vocoder"
-        } else if int8 {
-            " int8-vocoder"
-        } else {
-            ""
-        },
         synth / audio,
         peak_rss()
     );

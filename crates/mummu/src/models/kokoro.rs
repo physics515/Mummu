@@ -208,6 +208,8 @@ struct Conv {
     int8: Option<crate::flex::conv_i8::QConv1d>,
     /// While calibrating: running per-input-channel `max |x|`.
     calib: Option<std::sync::Mutex<Vec<f32>>>,
+    /// Calibrated per-input-channel `max |x|` (kept for export).
+    amax: Option<Vec<f32>>,
 }
 
 /// f16 copies of a conv's weight and bias (see [`Kokoro::set_half_vocoder`]).
@@ -236,6 +238,7 @@ impl Conv {
             half: None,
             int8: None,
             calib: None,
+            amax: None,
         })
     }
 
@@ -257,8 +260,10 @@ impl Conv {
         let w = readback(self.w.clone())?;
         let b = self.b.clone().map(readback).transpose()?;
         let (dil, pad) = (self.opt.dilation[0], self.opt.padding[0]);
-        let amax = self.calib.take().map(|m| m.into_inner().expect("calib lock"));
-        self.int8 = Some(match amax {
+        if let Some(m) = self.calib.take() {
+            self.amax = Some(m.into_inner().expect("calib lock"));
+        }
+        self.int8 = Some(match self.amax.clone() {
             Some(a) if a.iter().any(|v| *v > 0.0) => {
                 crate::flex::conv_i8::QConv1d::new_smoothed(
                     &w,
@@ -593,6 +598,12 @@ impl AdainResBlk {
             c.set_int8(on)?;
         }
         Ok(())
+    }
+
+    fn convs_mut(&mut self) -> Vec<&mut Conv> {
+        let mut v = vec![&mut self.conv1, &mut self.conv2];
+        v.extend(self.conv1x1.as_mut());
+        v
     }
 
     fn set_calib(&mut self, on: bool) {
@@ -1341,6 +1352,8 @@ pub struct Kokoro {
     text_encoder: TextEncoder,
     decoder: Decoder,
     device: Device,
+    /// Pinned worker pool chosen by [`Self::load`]'s tune (CPU only).
+    pool: Option<std::sync::Arc<rayon::ThreadPool>>,
 }
 
 fn readback<const D: usize>(t: Tensor<D>) -> Res<Vec<f32>> {
@@ -1365,6 +1378,7 @@ impl Kokoro {
             text_encoder: TextEncoder::load(&mut w, 3, 5)?,
             decoder: Decoder::load(&mut w)?,
             device: device.clone(),
+            pool: None,
         };
         // Unused by inference: ALBERT's pooler, InstanceNorm running stats.
         w.map.retain(|k, _| !k.starts_with("bert.pooler"));
@@ -1377,7 +1391,77 @@ impl Kokoro {
                 &left[..left.len().min(5)]
             )));
         }
+        let mut m = m;
+        m.auto()?;
         Ok(m)
+    }
+
+    /// Pick the fastest configuration for this machine, with no flags:
+    /// on the CPU, the int8 vocoder, the calibrated int8 decoder
+    /// (calibration shipped with Mummu for these weights) and a pool pinned
+    /// to the `n` fastest CPUs, `n` timed once per machine and cached
+    /// ([`crate::persist`]).
+    fn auto(&mut self) -> Res<()> {
+        if !crate::backend::is_flex(&self.device) {
+            return Ok(());
+        }
+        self.set_int8_vocoder(true)?;
+        self.set_int8_decoder_from(include_str!("kokoro-int8-calib.json"))?;
+        let ranked = crate::backend::cpus_ranked();
+        let all = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+        let key = format!("kokoro-threads-{}", crate::persist::cpu_fingerprint());
+        let n = match crate::persist::read(&key).and_then(|v| v.trim().parse().ok()) {
+            Some(n) => n,
+            None => {
+                let n = self.tune_threads(&ranked, all)?;
+                crate::persist::write(&key, &n.to_string());
+                n
+            }
+        };
+        self.pool = Some(std::sync::Arc::new(self.pool_of(&ranked, n)?));
+        Ok(())
+    }
+
+    fn pool_of(&self, ranked: &[usize], n: usize) -> Res<rayon::ThreadPool> {
+        let cpus = ranked.iter().take(n).copied().collect();
+        crate::backend::pinned_pool(cpus, n)
+            .map_err(|e| KokoroError::Input(format!("thread pool: {e}")))
+    }
+
+    /// Time a short sentence on pools of 1..=`all` fastest CPUs (doubling,
+    /// plus each frequency-cluster boundary) and return the fastest count.
+    fn tune_threads(&mut self, ranked: &[usize], all: usize) -> Res<usize> {
+        // "Remind me to call the dentist before lunch on Friday."
+        const IDS: &[u32] = &[
+            123, 83, 55, 156, 25, 56, 46, 16, 55, 157, 51, 16, 62, 63, 16, 53, 156, 76,
+            54, 16, 81, 51, 16, 46, 156, 86, 56, 62, 102, 61, 62, 16, 44, 83, 48, 156,
+            76, 123, 16, 54, 156, 138, 56, 133, 16, 157, 76, 56, 16, 48, 123, 156, 25, 46,
+            157, 24, 4,
+        ];
+        let style = vec![0.0f32; 256];
+        let freq = |c: usize| {
+            std::fs::read_to_string(format!(
+                "/sys/devices/system/cpu/cpu{c}/cpufreq/cpuinfo_max_freq"
+            ))
+            .unwrap_or_default()
+        };
+        let mut cands: Vec<usize> = (0..).map(|i| 1usize << i).take_while(|n| *n <= all).collect();
+        cands.extend((1..ranked.len()).filter(|&i| freq(ranked[i]) != freq(ranked[i - 1])));
+        cands.push(all);
+        cands.sort_unstable();
+        cands.dedup();
+        let mut best = (f64::MAX, all);
+        for n in cands.into_iter().filter(|n| *n >= 2) {
+            self.pool = Some(std::sync::Arc::new(self.pool_of(ranked, n)?));
+            self.synth(IDS, &style, 1.0, None)?; // warm
+            let t = std::time::Instant::now();
+            self.synth(IDS, &style, 1.0, None)?;
+            let dt = t.elapsed().as_secs_f64();
+            if dt < best.0 {
+                best = (dt, n);
+            }
+        }
+        Ok(best.1)
     }
 
     /// The style row Kokoro uses for `n_tokens` phonemes (pads excluded) from
@@ -1528,6 +1612,24 @@ impl Kokoro {
         speed: f32,
         noise_seed: Option<u64>,
     ) -> Res<(Speech, Timings)> {
+        self.run(|| self.synth_timed_here(ids, style, speed, noise_seed))
+    }
+
+    /// Run `f` on the tuned pool (or here when there is none).
+    fn run<R: Send>(&self, f: impl FnOnce() -> R + Send) -> R {
+        match &self.pool {
+            Some(p) => p.install(f),
+            None => f(),
+        }
+    }
+
+    fn synth_timed_here(
+        &self,
+        ids: &[u32],
+        style: &[f32],
+        speed: f32,
+        noise_seed: Option<u64>,
+    ) -> Res<(Speech, Timings)> {
         let f = self.front(ids, style, speed)?;
         let t2 = std::time::Instant::now();
         let dc = &self.decoder;
@@ -1549,7 +1651,7 @@ impl Kokoro {
     ///
     /// See [`Self::synth`].
     pub fn prepare(&self, ids: &[u32], style: &[f32], speed: f32) -> Res<Prepared> {
-        self.front(ids, style, speed).map(Prepared)
+        self.run(|| self.front(ids, style, speed).map(Prepared))
     }
 
     /// The vocoder on a [`Self::prepare`]d sentence; with [`Self::prepare`]
@@ -1559,6 +1661,10 @@ impl Kokoro {
     ///
     /// A device readback fails.
     pub fn vocode(&self, p: Prepared, noise_seed: Option<u64>) -> Res<Speech> {
+        self.run(|| self.vocode_here(p, noise_seed))
+    }
+
+    fn vocode_here(&self, p: Prepared, noise_seed: Option<u64>) -> Res<Speech> {
         let f = p.0;
         let g = &self.decoder.generator;
         let mut rng = noise_seed.map(Rng::new);
@@ -1591,7 +1697,19 @@ impl Kokoro {
         speed: f32,
         noise_seed: Option<u64>,
         first: usize,
-        mut sink: impl FnMut(&[f32]),
+        mut sink: impl FnMut(&[f32]) + Send,
+    ) -> Res<(Speech, Timings)> {
+        self.run(|| self.synth_stream_here(ids, style, speed, noise_seed, first, &mut sink))
+    }
+
+    fn synth_stream_here(
+        &self,
+        ids: &[u32],
+        style: &[f32],
+        speed: f32,
+        noise_seed: Option<u64>,
+        first: usize,
+        sink: &mut (dyn FnMut(&[f32]) + Send),
     ) -> Res<(Speech, Timings)> {
         let f = self.front(ids, style, speed)?;
         let t2 = std::time::Instant::now();
@@ -1682,6 +1800,47 @@ impl Kokoro {
         d.decode.iter_mut().for_each(|b| b.set_calib(true));
         for ids in calib {
             self.synth(ids, Self::style_row(voice, ids.len()), 1.0, None)?;
+        }
+        self.set_int8_decoder(true)
+    }
+
+    fn decoder_convs(&mut self) -> Vec<&mut Conv> {
+        let d = &mut self.decoder;
+        let mut v = d.encode.convs_mut();
+        for b in &mut d.decode {
+            v.extend(b.convs_mut());
+        }
+        v
+    }
+
+    /// The decoder calibration from [`Self::set_int8_decoder_calibrated`] as
+    /// JSON (per-conv channel maxima), to ship beside the weights so load
+    /// skips the calibration synthesis.
+    #[must_use]
+    pub fn int8_calibration(&mut self) -> String {
+        let a: Vec<Option<Vec<f32>>> =
+            self.decoder_convs().into_iter().map(|c| c.amax.clone()).collect();
+        serde_json::to_string(&a).expect("calibration json")
+    }
+
+    /// [`Self::set_int8_decoder_calibrated`] from saved
+    /// [`Self::int8_calibration`] JSON.
+    ///
+    /// # Errors
+    /// Bad JSON, a conv-count mismatch, or a weight readback fails.
+    pub fn set_int8_decoder_from(&mut self, json: &str) -> Res<()> {
+        let a: Vec<Option<Vec<f32>>> =
+            serde_json::from_str(json).map_err(|e| KokoroError::Input(format!("calibration: {e}")))?;
+        let convs = self.decoder_convs();
+        if a.len() != convs.len() {
+            return Err(KokoroError::Input(format!(
+                "calibration: {} convs, model has {}",
+                a.len(),
+                convs.len()
+            )));
+        }
+        for (c, m) in convs.into_iter().zip(a) {
+            c.amax = m;
         }
         self.set_int8_decoder(true)
     }

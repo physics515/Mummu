@@ -231,6 +231,45 @@ fn pin_to(cpus: &[usize]) {
     }
 }
 
+/// CPUs fastest first: by max frequency, then by last-level cache size
+/// (a V-cache CCD beats its twin), then by index. Empty where unreadable.
+#[must_use]
+pub fn cpus_ranked() -> Vec<usize> {
+    let rd = |p: String| std::fs::read_to_string(p).ok();
+    let llc = |c: usize| -> u64 {
+        (0..8)
+            .rev()
+            .find_map(|i| rd(format!("/sys/devices/system/cpu/cpu{c}/cache/index{i}/size")))
+            .and_then(|s| s.trim().trim_end_matches('K').parse().ok())
+            .unwrap_or(0)
+    };
+    let mut f: Vec<(u64, u64, usize)> = (0..1024)
+        .map_while(|c| {
+            rd(format!("/sys/devices/system/cpu/cpu{c}/cpufreq/cpuinfo_max_freq"))
+                .and_then(|s| s.trim().parse().ok())
+                .map(|hz: u64| (hz, llc(c), c))
+        })
+        .collect();
+    f.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
+    f.into_iter().map(|(_, _, c)| c).collect()
+}
+
+/// A rayon pool with one worker pinned to each of `cpus` (unpinned with
+/// `threads` workers where `cpus` is empty).
+///
+/// # Errors
+/// The pool can't be built.
+pub fn pinned_pool(
+    cpus: Vec<usize>,
+    threads: usize,
+) -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError> {
+    let n = if cpus.is_empty() { threads } else { cpus.len() };
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(n.max(1))
+        .start_handler(move |_| pin_to(&cpus))
+        .build()
+}
+
 /// The `n` CPUs with the highest max frequency (ties by index).
 fn fast_cpus(n: usize) -> Vec<usize> {
     let mut f: Vec<(u64, usize)> = (0..1024)
