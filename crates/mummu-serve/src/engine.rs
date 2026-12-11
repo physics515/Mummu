@@ -684,7 +684,25 @@ fn load_any(
                 }
                 Architecture::Olmoe => load_olmoe_gguf(&dir, &path, spec, device, policy, backend)?,
                 Architecture::Qwen35 => {
-                    load_qwen35_gguf(&dir, &path, spec, device, policy, backend)?
+                    let lm = load_qwen35_gguf(&dir, &path, spec, device, policy, backend)?;
+                    // A partitioned pack's FFN clusters run through the shared
+                    // pool: let `auto` choose the router's keep-fraction by
+                    // sample quality and measured speed (exact unless both pass).
+                    if let AnyLm::Qwen35(m) = &lm
+                        && let Some(pool) = m.ffn_pool.clone()
+                        && m.ffn_skip_tau <= 0.0
+                        && let Ok(enc) = tokenizer.encode(mummu::auto::LM_SAMPLE_TEXT, false)
+                        && let Err(e) = mummu::auto::tune_ffn_router(
+                            m,
+                            pool,
+                            format!("qwen35-{}", mummu::auto::file_id(&path)),
+                            enc.get_ids().to_vec(),
+                            device,
+                        )
+                    {
+                        eprintln!("[mummu-serve] FFN router auto-tune skipped: {e}");
+                    }
+                    lm
                 }
                 Architecture::MiniLm | Architecture::Qwen3Embed | Architecture::Qwen3Rerank => {
                     return Err(not_chat_servable(spec));

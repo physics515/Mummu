@@ -1879,7 +1879,7 @@ impl LoadedQwen35 {
         let pool = self
             .ffn_pool
             .as_ref()
-            .filter(|_| self.ffn_skip_tau <= 0.0)?;
+            .filter(|p| self.ffn_skip_tau <= 0.0 && !p.routed())?;
         if let Some(plan) = &self.ffn_plan
             && let Some(sched) = plan.layers.get(li)
         {
@@ -1957,7 +1957,10 @@ impl LoadedQwen35 {
             pool.apply_schedule(li, sched, device);
         }
         let [b, tt, hd] = ffn.dims();
-        let local_energy: Vec<f32> = if self.ffn_skip_tau > 0.0 {
+        // The shared router (`ExpertPool::set_keep_fraction`, tuned by
+        // `crate::auto`) or a measured tau: either needs the local energy.
+        let routed = self.ffn_skip_tau > 0.0 || pool.routed();
+        let local_energy: Vec<f32> = if routed {
             gate.powf_scalar(2.0)
                 .sum_dim(2)
                 .into_data()
@@ -1967,8 +1970,7 @@ impl LoadedQwen35 {
         } else {
             Vec::new()
         };
-        let skip =
-            (self.ffn_skip_tau > 0.0).then_some((self.ffn_skip_tau, local_energy.as_slice()));
+        let skip = routed.then_some((self.ffn_skip_tau, local_energy.as_slice()));
         let remote = {
             let _s = crate::prof::scope("ffn.remote");
             pool.run_dense(li, h2.reshape([b * tt, hd]), skip)
