@@ -241,7 +241,7 @@ pub fn tune<M: AutoModel>(m: &mut M, cpu: bool) -> Result<(), String> {
         }
     };
     m.set_pool(Some(Arc::new(pool_of(&ranked, n)?)));
-    tune_knobs(m, &format!("knobs-v2-{key}"), &on)
+    tune_knobs(m, &format!("knobs-v3-{key}"), &on)
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -312,9 +312,9 @@ fn tune_knobs<M: AutoModel>(m: &mut M, key: &str, on: &[bool]) -> Result<(), Str
     }
     let base = m.run_sample()?;
     apply(m, on)?;
-    let (mut t_cur, out) = time_sample(m)?;
     if trace {
-        eprintln!("mummu::auto: knobs off: {t_cur:.3}s, distance {:.3}", out.distance(&base));
+        let out = m.run_sample()?;
+        eprintln!("mummu::auto: knobs off: distance {:.3}", out.distance(&base));
     }
     let n = m.knobs().len();
     let mut levels = Vec::with_capacity(n);
@@ -323,32 +323,35 @@ fn tune_knobs<M: AutoModel>(m: &mut M, key: &str, on: &[bool]) -> Result<(), Str
             let ks = m.knobs();
             (ks[i].name(), ks[i].levels())
         };
-        let mut best = (t_cur, 0usize);
+        // Ascending levels; each acceptable one is timed back-to-back with
+        // the incumbent (load on a shared machine drifts between trials).
+        let mut cur = 0usize;
         for l in 1..count {
             m.knobs()[i].set(l);
             let (t, o) = time_sample(m)?;
             let d = o.distance(&base);
-            if trace {
-                let desc = m.knobs()[i].describe(l);
-                eprintln!("mummu::auto: knob {name} {desc}: {t:.3}s, distance {d:.3}");
-            }
             if d > 1.0 {
+                if trace {
+                    eprintln!("mummu::auto: knob {name} {}: distance {d:.3} (not acceptable)", m.knobs()[i].describe(l));
+                }
                 break;
             }
-            if t < best.0 {
-                best = (t, l);
+            m.knobs()[i].set(cur);
+            let (tc, _) = time_sample(m)?;
+            if trace {
+                let dl = m.knobs()[i].describe(l);
+                let dc = m.knobs()[i].describe(cur);
+                eprintln!("mummu::auto: knob {name} {dl}: {t:.3}s vs {dc} {tc:.3}s, distance {d:.3}");
+            }
+            if t < tc * 0.97 {
+                cur = l;
             }
         }
-        let pick = if best.1 > 0 && best.0 < t_cur * 0.97 { best.1 } else { 0 };
-        m.knobs()[i].set(pick);
-        if pick > 0 {
-            t_cur = best.0;
-        }
+        m.knobs()[i].set(cur);
         if trace {
-            let desc = m.knobs()[i].describe(pick);
-            eprintln!("mummu::auto: knob {name} -> {desc}");
+            eprintln!("mummu::auto: knob {name} -> {}", m.knobs()[i].describe(cur));
         }
-        levels.push((name, pick));
+        levels.push((name, cur));
     }
     if let Ok(j) = serde_json::to_string(&KnobCache { state, levels }) {
         crate::persist::write(key, &j);
