@@ -1427,18 +1427,20 @@ impl crate::auto::AutoModel for Kokoro {
         format!("kokoro-{}", self.id)
     }
 
-    /// Five short assistant-style sentences with one `af_heart` style row.
+    /// Five short assistant-style sentences and one two-word one (short
+    /// utterances are where pauses weigh most) with one `af_heart` style row.
     fn run_sample(&self) -> Result<crate::auto::Output, String> {
         let style: Vec<f32> = include_bytes!("kokoro-sample-style.f32")
             .chunks_exact(4)
             .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             .collect();
-        let mut pcm = Vec::new();
+        let mut clips = Vec::new();
         for line in include_str!("kokoro-sample-ids.txt").lines() {
             let ids: Vec<u32> = line.split_whitespace().filter_map(|t| t.parse().ok()).collect();
-            pcm.extend(self.synth(&ids, &style, 1.0, None).map_err(|e| e.to_string())?.pcm);
+            clips.push(self.synth(&ids, &style, 1.0, None).map_err(|e| e.to_string())?.pcm);
         }
-        Ok(crate::auto::Output::Audio { pcm, rate: SAMPLE_RATE })
+        // Judged sentence by sentence (worst case).
+        Ok(crate::auto::Output::Clips { clips, rate: SAMPLE_RATE })
     }
 
     /// Stride-1 convs of the decoder blocks (one group each) and of each

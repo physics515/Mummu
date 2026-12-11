@@ -57,6 +57,10 @@ pub trait Knob {
 pub enum Output {
     /// Mono audio at `rate` Hz.
     Audio { pcm: Vec<f32>, rate: u32 },
+    /// Several mono clips at `rate` Hz (e.g. one per sentence), judged by
+    /// the worst clip: a loss confined to short utterances is not averaged
+    /// away by long ones.
+    Clips { clips: Vec<Vec<f32>>, rate: u32 },
     /// Next-token logits, `vocab` per row: judged by top-1 agreement.
     Logits { rows: Vec<f32>, vocab: usize },
     /// Embeddings, `dim` per row: judged by cosine.
@@ -80,6 +84,11 @@ impl Output {
             (Self::Audio { pcm: a, rate }, Self::Audio { pcm: b, .. }) => {
                 log_spectral_distance(a, b, *rate) / AUDIO_MAX_LSD_DB
             }
+            (Self::Clips { clips: a, rate }, Self::Clips { clips: b, .. }) if a.len() == b.len() => a
+                .iter()
+                .zip(b)
+                .map(|(a, b)| log_spectral_distance(a, b, *rate) / AUDIO_MAX_LSD_DB)
+                .fold(0.0, f64::max),
             (Self::Logits { rows: a, vocab }, Self::Logits { rows: b, .. }) => {
                 let am = |r: &[f32]| r.iter().enumerate().fold((0, f32::MIN), |m, (i, v)| if *v > m.1 { (i, *v) } else { m }).0;
                 let n = a.len() / vocab;
@@ -241,7 +250,7 @@ pub fn tune<M: AutoModel>(m: &mut M, cpu: bool) -> Result<(), String> {
         }
     };
     m.set_pool(Some(Arc::new(pool_of(&ranked, n)?)));
-    tune_knobs(m, &format!("knobs-v3-{key}"), &on)
+    tune_knobs(m, &format!("knobs-v4-{key}"), &on)
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
