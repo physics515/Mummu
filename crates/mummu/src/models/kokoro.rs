@@ -206,6 +206,8 @@ struct Conv {
     opt: ConvOptions<1>,
     half: Option<Half>,
     int8: Option<crate::flex::conv_i8::QConv1d>,
+    /// While calibrating: running per-input-channel `max |x|`.
+    calib: Option<std::sync::Mutex<Vec<f32>>>,
 }
 
 /// f16 copies of a conv's weight and bias (see [`Kokoro::set_half_vocoder`]).
@@ -233,6 +235,7 @@ impl Conv {
             opt: ConvOptions::new([stride], [pad], [dil], 1),
             half: None,
             int8: None,
+            calib: None,
         })
     }
 
@@ -253,19 +256,43 @@ impl Conv {
         let [co, ci, k] = self.w.dims();
         let w = readback(self.w.clone())?;
         let b = self.b.clone().map(readback).transpose()?;
-        self.int8 = Some(crate::flex::conv_i8::QConv1d::new(
-            &w,
-            b.as_deref(),
-            co,
-            ci,
-            k,
-            self.opt.dilation[0],
-            self.opt.padding[0],
-        ));
+        let (dil, pad) = (self.opt.dilation[0], self.opt.padding[0]);
+        let amax = self.calib.take().map(|m| m.into_inner().expect("calib lock"));
+        self.int8 = Some(match amax {
+            Some(a) if a.iter().any(|v| *v > 0.0) => {
+                crate::flex::conv_i8::QConv1d::new_smoothed(
+                    &w,
+                    b.as_deref(),
+                    co,
+                    ci,
+                    k,
+                    dil,
+                    pad,
+                    &a,
+                    smooth_alpha(),
+                )
+            }
+            _ => crate::flex::conv_i8::QConv1d::new(&w, b.as_deref(), co, ci, k, dil, pad),
+        });
         Ok(())
     }
 
+    /// Start (or stop) recording input channel maxima for [`Self::set_int8`].
+    fn set_calib(&mut self, on: bool) {
+        self.calib = on.then(|| std::sync::Mutex::new(vec![0.0; self.w.dims()[1]]));
+    }
+
     fn fwd(&self, x: Tensor<3>) -> Tensor<3> {
+        if let Some(m) = &self.calib {
+            let [_, ci, t] = x.dims();
+            let h = readback(x.clone()).expect("calib readback");
+            let mut m = m.lock().expect("calib lock");
+            for c in 0..ci {
+                for v in &h[c * t..(c + 1) * t] {
+                    m[c] = m[c].max(v.abs());
+                }
+            }
+        }
         if let Some(q) = &self.int8 {
             let device = x.device();
             let [_, _, t] = x.dims();
@@ -289,6 +316,14 @@ impl Conv {
             .cast(FloatDType::F32),
         }
     }
+}
+
+/// SmoothQuant migration strength (`MUMMU_SMOOTH_ALPHA`, default 0.5).
+fn smooth_alpha() -> f32 {
+    std::env::var("MUMMU_SMOOTH_ALPHA")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.5)
 }
 
 struct ConvT {
@@ -558,6 +593,14 @@ impl AdainResBlk {
             c.set_int8(on)?;
         }
         Ok(())
+    }
+
+    fn set_calib(&mut self, on: bool) {
+        self.conv1.set_calib(on);
+        self.conv2.set_calib(on);
+        if let Some(c) = &mut self.conv1x1 {
+            c.set_calib(on);
+        }
     }
 
     fn fwd(&self, x: Tensor<3>, s: &Tensor<2>) -> Tensor<3> {
@@ -1603,22 +1646,56 @@ impl Kokoro {
         self.decoder.generator.set_int8(on)
     }
 
-    /// The int8 host kernel for the decoder blocks' stride-1 convolutions
-    /// (after the durations, so these stay exact). **Fails the parity gate**
-    /// with the int8 vocoder (SNR 18.5 dB < 20 on sentence 0; with the F0/
-    /// energy blocks too, 7.5 dB), for twice-faster decoder blocks.
-    /// Experimental, off by default.
+    /// The int8 host kernel for the decode blocks' stride-1 convolutions
+    /// (after the durations, so these stay exact); the encode block stays
+    /// fp32. Uncalibrated this **fails the parity gate** (18.5 dB); use
+    /// [`Self::set_int8_decoder_calibrated`], which passes (22.0–27.4 dB on
+    /// the golden set, calibrated on disjoint sentences).
     ///
     /// # Errors
     /// A weight readback fails.
     pub fn set_int8_decoder(&mut self, on: bool) -> Res<()> {
+        let skip = int8_skip();
         let d = &mut self.decoder;
-        d.encode.set_int8(on)?;
-        for b in &mut d.decode {
-            b.set_int8(on)?;
+        d.encode.set_int8(on && !skip.contains(&0))?;
+        for (i, b) in d.decode.iter_mut().enumerate() {
+            b.set_int8(on && !skip.contains(&(i + 1)))?;
         }
         Ok(())
     }
+
+    /// [`Self::set_int8_decoder`] calibrated: synthesise `calib` (token-id
+    /// sentences) in fp32 while recording each decoder conv's per-channel input
+    /// maxima, then quantise with SmoothQuant migration so outlier channels no
+    /// longer swamp each time step's int8 scale.
+    ///
+    /// # Errors
+    /// Synthesis or a weight readback fails.
+    pub fn set_int8_decoder_calibrated(
+        &mut self,
+        calib: &[Vec<u32>],
+        voice: &[f32],
+    ) -> Res<()> {
+        self.set_int8_decoder(false)?;
+        let d = &mut self.decoder;
+        d.encode.set_calib(true);
+        d.decode.iter_mut().for_each(|b| b.set_calib(true));
+        for ids in calib {
+            self.synth(ids, Self::style_row(voice, ids.len()), 1.0, None)?;
+        }
+        self.set_int8_decoder(true)
+    }
+}
+
+/// Decoder blocks kept in fp32 by [`Kokoro::set_int8_decoder`]:
+/// `MUMMU_INT8_SKIP=0,4` (0 = encode, 1–4 = decode blocks). Default: the
+/// encode block, the most quantisation-sensitive (sentence 3 at 18.4 dB with
+/// it in int8, 22.9 dB without).
+fn int8_skip() -> Vec<usize> {
+    std::env::var("MUMMU_INT8_SKIP").map_or_else(
+        |_| vec![0],
+        |v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect(),
+    )
 }
 
 /// Read a Tang/kokoro-onnx voice pack: little-endian `f32`, `rows × 256`.

@@ -42,10 +42,22 @@ fn main() {
     model.set_half_vocoder(half);
     let int8 = std::env::var_os("KOKORO_INT8").is_some();
     model.set_int8_vocoder(int8).expect("int8");
-    model
-        .set_int8_decoder(std::env::var_os("KOKORO_INT8_DECODER").is_some())
-        .expect("int8 decoder");
     let voice = read_voice(Path::new(&a[2])).expect("voice");
+    match std::env::var("KOKORO_INT8_DECODER").as_deref() {
+        // `cal=PATH`: calibrated on PATH's id lines (counted in load time).
+        Ok(v) if v.starts_with("cal=") => {
+            let cal: Vec<Vec<u32>> = std::fs::read_to_string(&v[4..])
+                .expect("calibration ids")
+                .lines()
+                .map(|l| l.split_whitespace().map(|t| t.parse().expect("id")).collect())
+                .collect();
+            model
+                .set_int8_decoder_calibrated(&cal, &voice)
+                .expect("int8 decoder (calibrated)");
+        }
+        Ok(_) => model.set_int8_decoder(true).expect("int8 decoder"),
+        Err(_) => {}
+    }
     let load = t0.elapsed().as_secs_f64();
     let t = Instant::now();
     let _ = model

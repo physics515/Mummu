@@ -48,6 +48,9 @@ pub struct QConv1d {
     wp: Vec<i8>,
     w_scale: Vec<f32>,
     bias: Vec<f32>,
+    /// Per-input-channel multiplier applied before quantising (SmoothQuant);
+    /// empty = none.
+    in_mul: Vec<f32>,
 }
 
 fn quant_row(src: impl Iterator<Item = f32> + Clone, dst: &mut [i8]) -> f32 {
@@ -127,7 +130,53 @@ impl QConv1d {
             w: wq,
             w_scale,
             bias,
+            in_mul: Vec::new(),
         }
+    }
+
+    /// [`Self::new`] with SmoothQuant-style migration (Xiao et al. 2023): each
+    /// input channel `c` is divided by `s_c = amax_c^α / wmax_c^(1-α)` and its
+    /// weights multiplied by it, so outlier activation channels stop setting
+    /// every time step's int8 scale. `act_max[c]` is the calibrated `max |x_c|`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_smoothed(
+        w: &[f32],
+        bias: Option<&[f32]>,
+        co: usize,
+        ci: usize,
+        k: usize,
+        dil: usize,
+        pad: usize,
+        act_max: &[f32],
+        alpha: f32,
+    ) -> Self {
+        assert_eq!(act_max.len(), ci, "act_max per input channel");
+        let mut wmax = vec![0.0f32; ci];
+        for o in 0..co {
+            for c in 0..ci {
+                for j in 0..k {
+                    wmax[c] = wmax[c].max(w[(o * ci + c) * k + j].abs());
+                }
+            }
+        }
+        let s: Vec<f32> = (0..ci)
+            .map(|c| {
+                let (a, b) = (act_max[c].max(1e-5), wmax[c].max(1e-5));
+                let v = a.powf(alpha) / b.powf(1.0 - alpha);
+                if v.is_finite() && v > 0.0 { v } else { 1.0 }
+            })
+            .collect();
+        let mut ws = w.to_vec();
+        for o in 0..co {
+            for c in 0..ci {
+                for j in 0..k {
+                    ws[(o * ci + c) * k + j] *= s[c];
+                }
+            }
+        }
+        let mut q = Self::new(&ws, bias, co, ci, k, dil, pad);
+        q.in_mul = s.iter().map(|v| 1.0 / v).collect();
+        q
     }
 
     /// Output length for an input of `t` steps.
@@ -197,6 +246,11 @@ impl QConv1d {
                         continue;
                     }
                     fill(r - pad, &mut buf);
+                    if !self.in_mul.is_empty() {
+                        for (v, m) in buf.iter_mut().zip(&self.in_mul) {
+                            *v *= m;
+                        }
+                    }
                     *sr = quant_row(buf.iter().copied(), &mut qr[..ci]);
                 }
             });

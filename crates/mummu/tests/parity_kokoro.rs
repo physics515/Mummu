@@ -95,12 +95,25 @@ fn kokoro_matches_pytorch_fp32() {
     model
         .set_int8_vocoder(std::env::var_os("MUMMU_KOKORO_INT8").is_some())
         .expect("int8");
-    model
-        .set_int8_decoder(std::env::var_os("MUMMU_KOKORO_INT8_DECODER").is_some())
-        .expect("int8 decoder");
     let voice = read_voice(&env("MUMMU_KOKORO_VOICE")).expect("voice");
     let golden = env("MUMMU_KOKORO_GOLDEN");
     let ids = std::fs::read_to_string(golden.join("ids.txt")).expect("ids.txt");
+    match std::env::var("MUMMU_KOKORO_INT8_DECODER").as_deref() {
+        // `cal=PATH`: calibrate on PATH's sentences (one id list per line);
+        // keep them disjoint from the golden set.
+        Ok(v) if v.starts_with("cal=") => {
+            let cal: Vec<Vec<u32>> = std::fs::read_to_string(&v[4..])
+                .expect("calibration ids")
+                .lines()
+                .map(|l| l.split_whitespace().map(|t| t.parse().expect("id")).collect())
+                .collect();
+            model
+                .set_int8_decoder_calibrated(&cal, &voice)
+                .expect("int8 decoder (calibrated)");
+        }
+        Ok(_) => model.set_int8_decoder(true).expect("int8 decoder"),
+        Err(_) => {}
+    }
     for (i, line) in ids.lines().enumerate() {
         let ids: Vec<u32> = line
             .split_whitespace()
