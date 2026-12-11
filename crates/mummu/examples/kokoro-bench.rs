@@ -3,7 +3,8 @@
 //! `IDS.txt`: one sentence of phoneme ids per line (Tang's G2P output); the
 //! first line is the warm-up, the rest are timed — the same protocol as Tang's
 //! `kokoro_bench` (load, first-sentence latency, RTF = synth s / audio s).
-//! CPU threads: `RAYON_NUM_THREADS`.
+//! CPU threads: `RAYON_NUM_THREADS`; `KOKORO_FAST_CORES=N` instead pins N
+//! workers to the fastest cores (big.LITTLE).
 
 use std::path::Path;
 use std::time::Instant;
@@ -26,6 +27,10 @@ fn main() {
                 .collect()
         })
         .collect();
+    if let Some(n) = std::env::var("KOKORO_FAST_CORES").ok().and_then(|v| v.parse().ok()) {
+        let cpus = mummu::backend::use_fast_cores(n).expect("rayon pool");
+        eprintln!("pinned {n} workers to cpus {cpus:?}");
+    }
     let t0 = Instant::now();
     let device = if a[4] == "gpu" {
         mummu::backend::gpu_device()

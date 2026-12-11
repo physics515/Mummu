@@ -5129,6 +5129,7 @@ dependencies = [
  "hf-chat-template",
  "image",
  "inferno",
+ "libc",
  "mummu-mix",
  "mummu-num",
  "mummu-schedule",

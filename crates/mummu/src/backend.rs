@@ -173,6 +173,63 @@ pub fn cpu_device() -> burn::tensor::Device {
     burn::tensor::Device::flex()
 }
 
+/// Build rayon's global pool with `threads` workers pinned to the fastest
+/// CPUs (highest `cpuinfo_max_freq`), and pin the calling thread there too.
+/// On big.LITTLE phones the default pool lets work land on the little cores,
+/// which makes CPU stages slow and their timings noisy.
+///
+/// Call once, before any parallel work. Returns the CPUs used; empty where
+/// the frequencies can't be read (then nothing is pinned, the pool still
+/// gets `threads` workers).
+///
+/// # Errors
+/// The global pool was already built.
+pub fn use_fast_cores(threads: usize) -> Result<Vec<usize>, rayon::ThreadPoolBuildError> {
+    let cpus = fast_cpus(threads);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let pin = {
+        let cpus = cpus.clone();
+        move || {
+            if cpus.is_empty() {
+                return;
+            }
+            // SAFETY: a zeroed cpu_set_t is valid; the set lives on the stack
+            // for the duration of the call.
+            unsafe {
+                let mut set: libc::cpu_set_t = std::mem::zeroed();
+                for &c in &cpus {
+                    libc::CPU_SET(c, &mut set);
+                }
+                libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+            }
+        }
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let pin = || {};
+    pin();
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .start_handler(move |_| pin())
+        .build_global()?;
+    Ok(cpus)
+}
+
+/// The `n` CPUs with the highest max frequency (ties by index).
+fn fast_cpus(n: usize) -> Vec<usize> {
+    let mut f: Vec<(u64, usize)> = (0..1024)
+        .map_while(|c| {
+            std::fs::read_to_string(format!(
+                "/sys/devices/system/cpu/cpu{c}/cpufreq/cpuinfo_max_freq"
+            ))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .map(|hz: u64| (hz, c))
+        })
+        .collect();
+    f.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    f.into_iter().take(n).map(|(_, c)| c).collect()
+}
+
 /// Is `device` the burn-flex host? The host-only fast paths (fused GDN
 /// step, packed GEMM) gate on this so accelerator tensors never take a
 /// route whose extension impl exists only for `Flex`.
