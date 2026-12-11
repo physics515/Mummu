@@ -426,7 +426,10 @@ pub struct LoadedQwen4exp {
     pub config: Qwen4expConfig,
     /// [`Qwen4expConfig::blocks_config`], built once (sigmoid `DeltaNet` gate).
     pub blocks: Qwen35Config,
-    pub experts: RoutedExperts,
+    pub experts: std::sync::Arc<RoutedExperts>,
+    /// The shared MoE path over `experts` (router top-k cap, hot/cold
+    /// placement, one execution path with every other MoE).
+    pub pool: std::sync::Arc<crate::nn::ExpertPool>,
     /// `None` only for a header without PLE.
     pub ple: Option<PleInput>,
 }
@@ -622,11 +625,14 @@ fn assemble(
             "trunk tensors loaded but never assembled: {left:?}"
         ));
     }
+    let experts = std::sync::Arc::new(experts);
+    let pool = std::sync::Arc::new(experts::expert_pool(&experts));
     Ok(LoadedQwen4exp {
         model,
         config: cfg.clone(),
         blocks,
         experts,
+        pool,
         ple,
     })
 }
@@ -730,7 +736,116 @@ pub fn load_from_gguf(first_shard: &Path, device: &Device) -> Result<LoadedQwen4
         let table = PleTable::open(&f, hash.total_rows()).map_err(parse)?;
         Some(PleInput { hash, table })
     };
-    assemble(&config, TrunkWeights(loaded), experts, ple, device).map_err(parse)
+    let prompt = crate::tokenizer::tokenizer_from_gguf(&f)
+        .ok()
+        .and_then(|t| t.encode(crate::auto::LM_SAMPLE_TEXT, false).ok())
+        .map(|e| e.get_ids().to_vec());
+    let lm = assemble(&config, TrunkWeights(loaded), experts, ple, device).map_err(parse)?;
+    match prompt {
+        Some(p) if !p.is_empty() => {
+            if let Err(e) = lm.auto_tune(crate::auto::file_id(first_shard), p, device) {
+                eprintln!("[mummu] qwen4exp auto-tune skipped: {e}");
+            }
+        }
+        _ => eprintln!("[mummu] qwen4exp: no GGUF tokenizer, auto-tune skipped"),
+    }
+    Ok(lm)
+}
+
+impl LoadedQwen4exp {
+    /// Let [`crate::auto::tune_knobs`] pick, by sample quality and measured
+    /// speed: the routed top-k (lossy) and hot/cold expert placement
+    /// (lossless; on only when faster).
+    ///
+    /// # Errors
+    /// The sample fails.
+    pub fn auto_tune(&self, id: String, prompt: Vec<u32>, device: &Device) -> Result<Vec<usize>, String> {
+        let store = std::sync::Arc::clone(&self.experts);
+        let pool = std::sync::Arc::clone(&self.pool);
+        let hot_pool = std::sync::Arc::clone(&self.pool);
+        // Hotness: routing hits from the runs before placement is first
+        // turned on (the exact sample and the top-k search), read once.
+        let hits: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+        let hot_id = id.clone();
+        let place = move |s: usize| {
+            let budget = hot_budget_bytes(store.dense_expert_bytes());
+            let n_hot = if s == 0 { 0 } else { budget / store.dense_expert_bytes().max(1) };
+            // Hotness persists with the choice, so a cached "on" places the
+            // same set on the next load without re-sampling.
+            let empty = Vec::new();
+            let h = if s == 0 {
+                &empty
+            } else {
+                hits.get_or_init(|| {
+                    let key = format!("hot-{hot_id}-{}", crate::persist::cpu_fingerprint());
+                    let fresh = hot_pool.take_hits();
+                    if fresh.iter().any(|x| *x > 0) {
+                        if let Ok(j) = serde_json::to_string(&fresh) {
+                            crate::persist::write(&key, &j);
+                        }
+                        fresh
+                    } else {
+                        crate::persist::read(&key)
+                            .and_then(|j| serde_json::from_str(&j).ok())
+                            .unwrap_or(fresh)
+                    }
+                })
+            };
+            let promote = |l: usize, e: usize| -> Option<std::sync::Arc<dyn crate::nn::ExpertExec>> {
+                experts::HotExpert::load(&store, l, e)
+                    .ok()
+                    .map(|x| std::sync::Arc::new(x) as std::sync::Arc<dyn crate::nn::ExpertExec>)
+            };
+            let demote = |l: usize, e: usize| -> Option<std::sync::Arc<dyn crate::nn::ExpertExec>> {
+                Some(std::sync::Arc::new(experts::BankExpert {
+                    store: std::sync::Arc::clone(&store),
+                    layer: l,
+                    expert: e,
+                }))
+            };
+            hot_pool.place_hot(h, n_hot, &promote, &demote);
+            hot_pool.set_cold_pool(if s == 0 { None } else { slow_cores_pool() });
+        };
+        let mut m = crate::auto::LmKnobs {
+            model: self,
+            id: format!("qwen4exp-{id}"),
+            sample: crate::auto::LmSample::new(prompt, crate::auto::LM_SAMPLE_STEPS),
+            device: device.clone(),
+            knobs: vec![
+                crate::auto::moe_top_k_knob(pool, self.config.expert_used_count),
+                (crate::auto::Knob { name: "hot-placement".into(), settings: 2 }, Box::new(place)),
+            ],
+        };
+        crate::auto::tune_knobs(&mut m)
+    }
+}
+
+/// Bytes the hot expert tier may hold: a quarter of `MemAvailable` (at least
+/// one expert's worth when known), or [`experts::CACHE_ENV`] GiB when set
+/// (debug override).
+fn hot_budget_bytes(one: usize) -> usize {
+    if std::env::var(experts::CACHE_ENV).is_ok() {
+        return experts::cache_bytes_from_env();
+    }
+    crate::auto::mem_available_bytes()
+        .map_or(0, |b| usize::try_from(b / 4).unwrap_or(usize::MAX))
+        .max(one)
+}
+
+/// A pool over the CPUs slower than the fastest class (`None` when every
+/// CPU is equally fast or frequencies are unreadable).
+fn slow_cores_pool() -> Option<std::sync::Arc<rayon::ThreadPool>> {
+    let freq = |c: usize| {
+        std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{c}/cpufreq/cpuinfo_max_freq"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+    };
+    let ranked = crate::backend::cpus_ranked();
+    let top = freq(*ranked.first()?)?;
+    let slow = ranked.iter().filter(|&&c| freq(c).is_some_and(|f| f < top)).count();
+    (slow > 0)
+        .then(|| crate::backend::slow_pool(slow).ok().map(std::sync::Arc::new))
+        .flatten()
 }
 
 impl LoadedQwen4exp {
@@ -769,15 +884,13 @@ impl LoadedQwen4exp {
                 );
             }
         }
-        let routed = self
-            .experts
-            .routed_moe(
-                li,
-                &logits,
-                &host(mixed.clone()),
-                b * t,
-                self.config.expert_used_count,
-            )
+        // One expert path: route (top-k, capped by the auto-tuned knob),
+        // then the shared pool runs the experts wherever placement put them.
+        let n_exp = self.config.expert_count;
+        let k = self.pool.top_k(self.config.expert_used_count);
+        let routed = experts::route(&logits, b * t, n_exp, k)
+            .and_then(|r| experts::members(&r, n_exp))
+            .map(|m| self.pool.run_routed_host(li, &host(mixed.clone()), b * t, e, &m))
             .unwrap_or_else(|err| panic!("qwen4exp layer {li} routed experts: {err}"));
         let routed = Tensor::<3>::from_data(
             TensorData::new(routed, [b, t, e]),

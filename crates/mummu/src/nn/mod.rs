@@ -24,7 +24,7 @@ pub mod hadamard;
 pub mod packed_gemv;
 pub mod refarith;
 pub use moe::{
-    DeviceExpert, ExpertExec, ExpertPool, ExpertWeights, MoeExperts, Routing, SparseMoe,
+    DeviceExpert, ExpertExec, ExpertPool, ExpertWeights, MoeExperts, Routing, SparseMoe, coverage_route,
     SparseMoeConfig, SparseMoePerExpert, StagedExpert, trace_layer, trace_us,
 };
 pub use packed_gemv::{

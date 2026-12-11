@@ -1150,6 +1150,110 @@ impl RoutedExperts {
     }
 }
 
+/// One routed expert of a [`RoutedExperts`] store as the shared MoE path's
+/// [`crate::nn::ExpertExec`]: the cold tier, computed straight from the
+/// quantized (possibly file-backed) banks.
+pub struct BankExpert {
+    pub store: Arc<RoutedExperts>,
+    pub layer: usize,
+    pub expert: usize,
+}
+
+impl crate::nn::ExpertExec for BankExpert {
+    fn tier(&self) -> crate::tier::Tier {
+        crate::tier::Tier { device: 0, precision: crate::tier::Precision::Q4 }
+    }
+    fn resident_bytes(&self) -> u64 {
+        0
+    }
+    fn run(&self, x: &[f32], rows: usize, _hidden: usize) -> Vec<f32> {
+        self.store
+            .expert_ffn(self.layer, self.expert, x, rows)
+            .unwrap_or_else(|e| panic!("qwen4exp layer {} expert {}: {e}", self.layer, self.expert))
+    }
+}
+
+/// The hot tier: one expert dequantized to f32 once and kept (no churn —
+/// placement picks the set). Bit-identical to [`BankExpert`] (same kernel
+/// over the same row values).
+pub struct HotExpert {
+    weights: DenseExpert,
+}
+
+impl HotExpert {
+    /// Dequantize `(layer, expert)` of `store`.
+    ///
+    /// # Errors
+    /// Out of range or an I/O failure.
+    pub fn load(store: &RoutedExperts, layer: usize, expert: usize) -> Result<Self, String> {
+        store.check_expert(layer, expert)?;
+        let banks = &store.layers[layer];
+        Ok(Self {
+            weights: DenseExpert {
+                hidden: store.hidden,
+                ffn: store.ffn,
+                gate: banks.gate.dequantize_expert(expert)?,
+                up: banks.up.dequantize_expert(expert)?,
+                down: banks.down.dequantize_expert(expert)?,
+            },
+        })
+    }
+}
+
+impl crate::nn::ExpertExec for HotExpert {
+    fn tier(&self) -> crate::tier::Tier {
+        crate::tier::Tier { device: 0, precision: crate::tier::Precision::F32 }
+    }
+    fn resident_bytes(&self) -> u64 {
+        let d = &self.weights;
+        ((d.gate.len() + d.up.len() + d.down.len()) * std::mem::size_of::<f32>()) as u64
+    }
+    fn run(&self, x: &[f32], rows: usize, _hidden: usize) -> Vec<f32> {
+        if rows == 0 {
+            return Vec::new();
+        }
+        ExpertWeights::Dense(&self.weights)
+            .ffn(x, rows)
+            .unwrap_or_else(|e| panic!("qwen4exp hot expert: {e}"))
+    }
+}
+
+/// The shared [`crate::nn::ExpertPool`] over every expert of `store`, all
+/// in the cold tier.
+#[must_use]
+pub fn expert_pool(store: &Arc<RoutedExperts>) -> crate::nn::ExpertPool {
+    crate::nn::ExpertPool::new(
+        (0..store.n_layers())
+            .map(|layer| {
+                (0..store.n_experts())
+                    .map(|expert| {
+                        Arc::new(BankExpert { store: Arc::clone(store), layer, expert })
+                            as Arc<dyn crate::nn::ExpertExec>
+                    })
+                    .collect()
+            })
+            .collect(),
+    )
+}
+
+/// `routing` as the pool's per-expert `(row, weight)` lists.
+///
+/// # Errors
+/// A routed id out of range.
+pub fn members(routing: &Routing, n_experts: usize) -> Result<Vec<Vec<(usize, f32)>>, String> {
+    let mut m: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_experts];
+    for t in 0..routing.n {
+        for s in 0..routing.k {
+            let e = routing.ids[t * routing.k + s] as usize;
+            if e >= n_experts {
+                return Err(format!("routed expert {e} out of range ({n_experts})"));
+            }
+            m[e].push((t, routing.weights[t * routing.k + s]));
+        }
+    }
+    Ok(m)
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Instant;

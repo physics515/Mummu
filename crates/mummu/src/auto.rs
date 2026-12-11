@@ -150,6 +150,272 @@ pub trait AutoModel {
     fn quant_sites(&mut self) -> Vec<(usize, &mut dyn QuantSite)>;
     /// Run future work on `pool` (None: the caller's).
     fn set_pool(&mut self, pool: Option<Arc<rayon::ThreadPool>>);
+    /// Lossy (or placement) knobs [`tune_knobs`] may turn. Default: none.
+    fn knobs(&self) -> Vec<Knob> {
+        Vec::new()
+    }
+    /// Put knob `knob` at `setting` (`0` = exact / off).
+    fn set_knob(&mut self, _knob: usize, _setting: usize) {}
+}
+
+/// One optimisation a model exposes: settings `0..settings`, `0` exact (or
+/// off), higher more aggressive. [`tune_knobs`] picks the most aggressive
+/// setting whose sample [`Output`] is still [`Output::acceptable`] against
+/// the all-exact run AND that is measurably faster than setting 0.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Knob {
+    /// Stable name (part of the cache key).
+    pub name: String,
+    /// Number of settings (≥ 1).
+    pub settings: usize,
+}
+
+/// A setting must beat setting 0 by this share of its time to count as
+/// "measurably faster".
+pub const KNOB_SPEED_MARGIN: f64 = 0.03;
+
+/// Best of two timed sample runs (seconds) and the first run's output.
+fn timed_sample<M: AutoModel>(m: &M) -> Result<(Output, f64), String> {
+    let t = std::time::Instant::now();
+    let out = m.run_sample()?;
+    let a = t.elapsed().as_secs_f64();
+    let t = std::time::Instant::now();
+    m.run_sample()?;
+    Ok((out, a.min(t.elapsed().as_secs_f64())))
+}
+
+/// Search one knob with every other knob where it is: returns the chosen
+/// setting (left applied). `base` is the all-exact output.
+///
+/// # Errors
+/// The sample fails.
+pub fn search_knob<M: AutoModel>(m: &mut M, knob: usize, settings: usize, base: &Output) -> Result<usize, String> {
+    let trace = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace");
+    m.set_knob(knob, 0);
+    m.run_sample()?; // warm
+    let (_, t0) = timed_sample(m)?;
+    let mut best = 0;
+    for s in 1..settings {
+        m.set_knob(knob, s);
+        let (out, t) = timed_sample(m)?;
+        let ok = out.acceptable(base);
+        if trace {
+            eprintln!(
+                "mummu::auto: knob {knob} setting {s}: distance {:.3}, {:.1} ms vs {:.1} ms",
+                out.distance(base),
+                t * 1e3,
+                t0 * 1e3
+            );
+        }
+        if !ok {
+            break; // settings are ordered: more aggressive only gets worse
+        }
+        if t < t0 * (1.0 - KNOB_SPEED_MARGIN) {
+            best = s;
+        }
+    }
+    m.set_knob(knob, best);
+    Ok(best)
+}
+
+/// Pick and apply every knob's setting (cached per weights × machine; a
+/// choice made on a busy machine is redone on a quiet load). Runs on any
+/// device: unlike [`tune`] it changes nothing host-specific.
+/// `MUMMU_AUTO=off` leaves every knob at 0.
+///
+/// # Errors
+/// The sample fails.
+pub fn tune_knobs<M: AutoModel>(m: &mut M) -> Result<Vec<usize>, String> {
+    let knobs = m.knobs();
+    if knobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    if std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0") {
+        (0..knobs.len()).for_each(|i| m.set_knob(i, 0));
+        return Ok(vec![0; knobs.len()]);
+    }
+    let key = format!("{}-{}", m.weights_id(), crate::persist::cpu_fingerprint());
+    let all = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+    let cached: Vec<Option<usize>> = knobs
+        .iter()
+        .map(|k| {
+            let v = crate::persist::read(&format!("knob-{key}-{}", k.name))?;
+            let mut it = v.split_whitespace();
+            let s: usize = it.next()?.parse().ok()?;
+            let busy = it.next() == Some("busy");
+            (s < k.settings && (!busy || machine_busy(all))).then_some(s)
+        })
+        .collect();
+    if cached.iter().all(Option::is_some) {
+        let picks: Vec<usize> = cached.into_iter().map(Option::unwrap_or_default).collect();
+        picks.iter().enumerate().for_each(|(i, s)| m.set_knob(i, *s));
+        return Ok(picks);
+    }
+    (0..knobs.len()).for_each(|i| m.set_knob(i, 0));
+    let base = m.run_sample()?;
+    let busy = machine_busy(all);
+    let mut picks = Vec::with_capacity(knobs.len());
+    for (i, k) in knobs.iter().enumerate() {
+        let s = search_knob(m, i, k.settings, &base)?;
+        crate::persist::write(
+            &format!("knob-{key}-{}", k.name),
+            &if busy { format!("{s} busy") } else { s.to_string() },
+        );
+        picks.push(s);
+    }
+    Ok(picks)
+}
+
+/// Linux `MemAvailable` in bytes (`None` elsewhere): what placement sizes
+/// its fast tier from.
+#[must_use]
+pub fn mem_available_bytes() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = s.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb * 1024)
+}
+
+/// A causal LM's sample for [`AutoModel::run_sample`]: the prompt, then a
+/// fixed continuation (the model's own greedy output, recorded on the first
+/// call, which [`tune_knobs`] makes with every knob exact) fed one token at
+/// a time; one logits row per position. Teacher-forced, so one changed
+/// token never cascades.
+pub struct LmSample {
+    pub prompt: Vec<u32>,
+    pub steps: usize,
+    seq: std::sync::OnceLock<Vec<u32>>,
+}
+
+impl LmSample {
+    #[must_use]
+    pub const fn new(prompt: Vec<u32>, steps: usize) -> Self {
+        Self { prompt, steps, seq: std::sync::OnceLock::new() }
+    }
+
+    /// Run the sample on `m`.
+    ///
+    /// # Errors
+    /// Empty prompt or a logits read-back failure.
+    pub fn run<M: crate::models::CausalLm>(&self, m: &M, device: &burn::tensor::Device) -> Result<Output, String> {
+        if self.prompt.is_empty() {
+            return Err("empty sample prompt".into());
+        }
+        let host = |t: burn::tensor::Tensor<2>| -> Result<Vec<f32>, String> {
+            t.into_data().convert::<f32>().try_into_vec::<f32>().map_err(|e| format!("{e:?}"))
+        };
+        let argmax = |r: &[f32]| -> u32 {
+            let i = r.iter().enumerate().fold((0, f32::MIN), |b, (i, v)| if *v > b.1 { (i, *v) } else { b }).0;
+            u32::try_from(i).unwrap_or(0)
+        };
+        let mut cache = m.new_cache();
+        let mut rows = host(m.forward(&self.prompt, 0, &mut cache, device))?;
+        let vocab = rows.len();
+        let cont: Vec<u32> = match self.seq.get() {
+            Some(s) => s.clone(),
+            None => {
+                let mut s = Vec::with_capacity(self.steps);
+                let mut last = argmax(&rows);
+                for i in 0..self.steps {
+                    s.push(last);
+                    let r = host(m.forward(&[last], self.prompt.len() + i, &mut cache, device))?;
+                    last = argmax(&r);
+                    rows.extend(r);
+                }
+                let _ = self.seq.set(s);
+                return Ok(Output::Logits { rows, vocab });
+            }
+        };
+        for (i, t) in cont.iter().enumerate() {
+            rows.extend(host(m.forward(&[*t], self.prompt.len() + i, &mut cache, device))?);
+        }
+        Ok(Output::Logits { rows, vocab })
+    }
+}
+
+/// [`AutoModel`] for a causal LM whose only tunables are knobs (closures
+/// over the model's shared pools): what qwen35 and qwen4exp hand to
+/// [`tune_knobs`].
+pub struct LmKnobs<'a, M: crate::models::CausalLm> {
+    pub model: &'a M,
+    pub id: String,
+    pub sample: LmSample,
+    pub device: burn::tensor::Device,
+    pub knobs: Vec<(Knob, Box<dyn Fn(usize) + 'a>)>,
+}
+
+impl<M: crate::models::CausalLm> AutoModel for LmKnobs<'_, M> {
+    fn weights_id(&self) -> String {
+        self.id.clone()
+    }
+    fn run_sample(&self) -> Result<Output, String> {
+        self.sample.run(self.model, &self.device)
+    }
+    fn quant_sites(&mut self) -> Vec<(usize, &mut dyn QuantSite)> {
+        Vec::new()
+    }
+    fn set_pool(&mut self, _pool: Option<Arc<rayon::ThreadPool>>) {}
+    fn knobs(&self) -> Vec<Knob> {
+        self.knobs.iter().map(|(k, _)| k.clone()).collect()
+    }
+    fn set_knob(&mut self, knob: usize, setting: usize) {
+        if let Some((_, f)) = self.knobs.get(knob) {
+            f(setting);
+        }
+    }
+}
+
+/// The text an LM's tuning sample starts from (tokenized by the model's
+/// own tokenizer): ordinary assistant prose, so the judged continuation is
+/// the kind of output a reader sees.
+pub const LM_SAMPLE_TEXT: &str = "The water cycle describes how water moves between the oceans, the air and the land. Explain it simply, step by step:";
+
+/// Greedy continuation length of an LM sample (50 logits rows with the
+/// prompt's: one disagreement is the 98 % bar).
+pub const LM_SAMPLE_STEPS: usize = 49;
+
+/// Keep-fractions the FFN router knob steps through (setting 0 exact).
+pub const FFN_KEEP_STEPS: [f32; 7] = [1.0, 0.97, 0.94, 0.9, 0.85, 0.8, 0.7];
+
+/// The shared FFN-router knob over `pool`.
+#[must_use]
+pub fn ffn_router_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(usize)>) {
+    (
+        Knob { name: "ffn-keep".into(), settings: FFN_KEEP_STEPS.len() },
+        Box::new(move |s| pool.set_keep_fraction(FFN_KEEP_STEPS[s.min(FFN_KEEP_STEPS.len() - 1)])),
+    )
+}
+
+/// Tune a partitioned dense model's FFN router (and lookahead prefetch,
+/// when its pool stages): the one call every model with a shared pool makes.
+///
+/// # Errors
+/// The sample fails.
+pub fn tune_ffn_router<M: crate::models::CausalLm>(
+    model: &M,
+    pool: Arc<crate::nn::ExpertPool>,
+    id: String,
+    prompt: Vec<u32>,
+    device: &burn::tensor::Device,
+) -> Result<Vec<usize>, String> {
+    let mut m = LmKnobs {
+        model,
+        id,
+        sample: LmSample::new(prompt, LM_SAMPLE_STEPS),
+        device: device.clone(),
+        knobs: vec![ffn_router_knob(pool)],
+    };
+    tune_knobs(&mut m)
+}
+
+/// The routed-MoE top-k knob: setting `s` caps k at `k - s`, down to `k/2`.
+#[must_use]
+pub fn moe_top_k_knob(pool: Arc<crate::nn::ExpertPool>, k: usize) -> (Knob, Box<dyn Fn(usize)>) {
+    let k = k.max(1);
+    (
+        Knob { name: format!("moe-top-k-{k}"), settings: k - k / 2 + usize::from(k > 1) },
+        Box::new(move |s| pool.set_top_k_cap(if s == 0 { 0 } else { (k - s).max(1) })),
+    )
 }
 
 /// A content id for a weights file: its length plus a hash of its first and
@@ -323,4 +589,77 @@ fn tune_threads<M: AutoModel>(m: &mut M, ranked: &[usize], all: usize) -> Result
         }
     }
     Ok(best.1)
+}
+
+#[cfg(test)]
+mod knob_tests {
+    use super::*;
+
+    /// A fake model: knob setting `s` takes `20 - 4·s` ms (or flat when
+    /// `flat`), and its argmax goes wrong on every row past `bad_from`.
+    struct Fake {
+        s: usize,
+        bad_from: usize,
+        flat: bool,
+    }
+
+    impl AutoModel for Fake {
+        fn weights_id(&self) -> String {
+            "fake".into()
+        }
+        fn run_sample(&self) -> Result<Output, String> {
+            let ms = if self.flat { 12 } else { 20 - 4 * self.s as u64 };
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            let n = 50;
+            let mut rows = vec![0f32; n * 2];
+            for i in 0..n {
+                let wrong = self.s >= self.bad_from && i < 5;
+                rows[i * 2 + usize::from(wrong)] = 1.0;
+            }
+            Ok(Output::Logits { rows, vocab: 2 })
+        }
+        fn quant_sites(&mut self) -> Vec<(usize, &mut dyn QuantSite)> {
+            Vec::new()
+        }
+        fn set_pool(&mut self, _: Option<Arc<rayon::ThreadPool>>) {}
+        fn knobs(&self) -> Vec<Knob> {
+            vec![Knob { name: "k".into(), settings: 5 }]
+        }
+        fn set_knob(&mut self, _: usize, s: usize) {
+            self.s = s;
+        }
+    }
+
+    #[test]
+    fn knob_search_picks_most_aggressive_acceptable_and_faster() {
+        let mut m = Fake { s: 0, bad_from: 4, flat: false };
+        let base = m.run_sample().unwrap();
+        assert_eq!(search_knob(&mut m, 0, 5, &base).unwrap(), 3);
+        assert_eq!(m.s, 3);
+    }
+
+    #[test]
+    fn knob_search_keeps_exact_when_not_faster() {
+        let mut m = Fake { s: 0, bad_from: 9, flat: true };
+        let base = m.run_sample().unwrap();
+        assert_eq!(search_knob(&mut m, 0, 5, &base).unwrap(), 0);
+    }
+
+    #[test]
+    fn knob_search_keeps_exact_when_first_step_degrades() {
+        let mut m = Fake { s: 0, bad_from: 1, flat: false };
+        let base = m.run_sample().unwrap();
+        assert_eq!(search_knob(&mut m, 0, 5, &base).unwrap(), 0);
+    }
+
+    #[test]
+    fn top_k_knob_spans_k_down_to_half() {
+        let pool = Arc::new(crate::nn::ExpertPool::new(vec![vec![]]));
+        let (k, f) = moe_top_k_knob(Arc::clone(&pool), 8);
+        assert_eq!(k.settings, 5);
+        f(4);
+        assert_eq!(pool.top_k(8), 4);
+        f(0);
+        assert_eq!(pool.top_k(8), 8);
+    }
 }
