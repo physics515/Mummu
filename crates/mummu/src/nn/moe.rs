@@ -136,7 +136,7 @@ impl SparseMoe {
         // where an expert is in the token's top-k, exact zero elsewhere. The
         // scatter is an on-device arange-compare — burn's `one_hot` reads the
         // indices back to the host, which would sync every layer.
-        let logits = self.gate.forward(xt.clone()); // [bt, e]
+        let logits = super::linear2(&self.gate, xt.clone()); // [bt, e]
         debug_assert!(
             logits.dims() == [bt, n_experts],
             "router width must be num_experts"
@@ -252,7 +252,7 @@ impl SparseMoePerExpert {
             "MoE forward: top_k ({top_k}) must be in 1..=num_experts ({e})"
         );
 
-        let logits = self.gate.forward(xt); // [bt, e]
+        let logits = super::linear2(&self.gate, xt); // [bt, e]
         let probs = activation::softmax(logits.cast(DType::F32), 1);
         let (vals, idx) = probs.topk_with_indices(top_k, 1); // both [bt, k]
         let vals = if norm_topk_prob {
@@ -325,6 +325,64 @@ impl SparseMoePerExpert {
             out = out.select_assign(0, rows_t, y.mul(scale), burn::tensor::IndexingUpdateOp::Add);
         }
         out
+    }
+}
+
+/// A sparse `MoE` feed-forward whose expert weights are either one fused
+/// float bank ([`SparseMoe`], dense-mask compute) or separate, possibly
+/// quantized, triples ([`SparseMoePerExpert`], routed compute — optionally
+/// through an [`ExpertPool`]). A model holds this and never branches on the
+/// storage itself: the import decides the variant, the forward is one call.
+#[derive(Module, Debug)]
+pub enum MoeFfn {
+    Fused(SparseMoe),
+    PerExpert(SparseMoePerExpert),
+}
+
+impl MoeFfn {
+    /// `[b, t, hidden]` → `[b, t, hidden]`. With `pool = Some((pool, layer))`
+    /// a per-expert layer's experts execute in the pool (its own experts are
+    /// placeholders then); a fused layer ignores the pool.
+    #[must_use]
+    pub fn forward(
+        &self,
+        x: Tensor<3>,
+        top_k: usize,
+        norm_topk_prob: bool,
+        pool: Option<(&ExpertPool, usize)>,
+    ) -> Tensor<3> {
+        match (self, pool) {
+            (Self::Fused(m), _) => m.forward(x, top_k, norm_topk_prob),
+            (Self::PerExpert(m), Some((pool, layer))) => {
+                m.forward_pooled(x, top_k, norm_topk_prob, pool, layer)
+            }
+            (Self::PerExpert(m), None) => m.forward(x, top_k, norm_topk_prob),
+        }
+    }
+
+    /// The routing projection, whichever way the experts are stored.
+    #[must_use]
+    pub fn router(&self) -> &Linear {
+        match self {
+            Self::Fused(m) => &m.gate,
+            Self::PerExpert(m) => &m.gate,
+        }
+    }
+
+    /// Mutable [`Self::router`], for importers.
+    pub fn router_mut(&mut self) -> &mut Linear {
+        match self {
+            Self::Fused(m) => &mut m.gate,
+            Self::PerExpert(m) => &mut m.gate,
+        }
+    }
+
+    /// The per-expert triples, `None` for a fused bank.
+    pub fn experts_mut(&mut self) -> Option<&mut Vec<ExpertWeights>> {
+        match self {
+            Self::Fused(_) => None,
+            Self::PerExpert(m) => Some(&mut m.experts),
+        }
     }
 }
 

@@ -77,7 +77,6 @@ pub enum AnyLm {
     Qwen3(qwen3::LoadedQwen3),
     Lfm2(lfm2::LoadedLfm2),
     Olmoe(olmoe::LoadedOlmoe),
-    OlmoeQ(olmoe::LoadedOlmoeQ),
     Qwen35(qwen35::LoadedQwen35),
 }
 
@@ -111,12 +110,6 @@ impl AnyLm {
                 .await
             }
             Self::Olmoe(m) => {
-                mummu::models::generate_constrained(
-                    m, prompt_ids, max_tokens, opts, device, on_token, constraint,
-                )
-                .await
-            }
-            Self::OlmoeQ(m) => {
                 mummu::models::generate_constrained(
                     m, prompt_ids, max_tokens, opts, device, on_token, constraint,
                 )
@@ -718,7 +711,7 @@ fn load_olmoe_gguf(
             // tiered across every device present.
             clear_tiers();
             let pool = build_tiered_experts(&pack_dir, backend, cpu_only)?;
-            AnyLm::OlmoeQ(
+            AnyLm::Olmoe(
                 olmoe::load_trunk_from_pack(&pack_dir, device)
                     .map_err(|e| e.to_string())?
                     .with_pool(pool),
@@ -727,7 +720,7 @@ fn load_olmoe_gguf(
             // Pack path: experts pre-quantized per member, all
             // on this backend at the planned level.
             let level = precision_for(policy);
-            AnyLm::OlmoeQ(
+            AnyLm::Olmoe(
                 olmoe::load_from_pack(&pack_dir, device, &|_| level).map_err(|e| e.to_string())?,
             )
         }
@@ -735,7 +728,7 @@ fn load_olmoe_gguf(
         AnyLm::Olmoe(olmoe::load_from_gguf(path, device).map_err(|e| e.to_string())?)
     } else {
         // P9 MoE: per-expert quantized experts, routed compute.
-        AnyLm::OlmoeQ(
+        AnyLm::Olmoe(
             olmoe::load_from_gguf_quantized(path, device, policy).map_err(|e| e.to_string())?,
         )
     };
@@ -4821,7 +4814,7 @@ fn after_generation(m: &Loaded, tokens: usize, elapsed_ms: u64) {
         eprint!("{}", mummu::flex::insitu::report());
         mummu::flex::insitu::reset();
     }
-    if matches!(&m.lm, AnyLm::OlmoeQ(q) if q.pool.is_some()) {
+    if matches!(&m.lm, AnyLm::Olmoe(q) if q.pool.is_some()) {
         rebalance_tiers();
     }
 }
