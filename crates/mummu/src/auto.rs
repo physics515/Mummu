@@ -429,9 +429,97 @@ pub fn tune_ffn_router<M: crate::models::CausalLm>(
         id,
         sample: LmSample::new(prompt, LM_SAMPLE_STEPS),
         device: device.clone(),
-        knobs: vec![ffn_router_knob(pool)],
+        knobs: {
+            let mut k = vec![ffn_router_knob(Arc::clone(&pool))];
+            if pool.stageable() {
+                k.push(prefetch_knob(pool));
+            }
+            k
+        },
     };
     tune_knobs(&mut m)
+}
+
+/// Router-lookahead prefetch over `pool` (lossless; on only when faster):
+/// every pooled MoE and partitioned dense FFN offers it when its pool stages.
+#[must_use]
+pub fn prefetch_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(usize)>) {
+    (
+        Knob { name: "lookahead-prefetch".into(), settings: 2 },
+        Box::new(move |s| pool.set_prefetch(s == 1)),
+    )
+}
+
+/// The miss split over `pool` (lossless): a share of each routed layer's
+/// non-resident experts runs on `device` while the host computes the rest,
+/// the share tuned per layer by the AIMD controller.
+#[must_use]
+pub fn miss_split_knob(pool: Arc<crate::nn::ExpertPool>, device: burn::tensor::Device) -> (Knob, Box<dyn Fn(usize)>) {
+    (
+        Knob { name: "moe-miss-split".into(), settings: 2 },
+        Box::new(move |s| pool.set_miss_split((s == 1).then(|| device.clone()))),
+    )
+}
+
+/// Hot placement for a staging pool (lossless): the hottest units (persisted
+/// hotness under `id`, else the hits seen so far) stay staged on `device`
+/// within `budget_bytes`; off evicts them again.
+#[must_use]
+pub fn hot_stage_knob(
+    pool: Arc<crate::nn::ExpertPool>,
+    device: burn::tensor::Device,
+    id: String,
+    budget_bytes: u64,
+) -> (Knob, Box<dyn Fn(usize)>) {
+    (
+        Knob { name: "hot-placement".into(), settings: 2 },
+        Box::new(move |s| {
+            let hits = if s == 0 { Vec::new() } else { hotness_for(&pool, &id) };
+            let one = (0..pool.num_layers())
+                .find(|&l| pool.row_len(l) > 0)
+                .map_or(0, |l| pool.get(l, 0).stage_bytes())
+                .max(1);
+            let n_hot = if s == 0 { 0 } else { usize::try_from(budget_bytes / one).unwrap_or(usize::MAX) };
+            let promote = |l: usize, e: usize| {
+                let x = pool.get(l, e);
+                x.stage(&device);
+                Some(x)
+            };
+            let demote = |l: usize, e: usize| {
+                let x = pool.get(l, e);
+                x.evict();
+                Some(x)
+            };
+            pool.place_hot(&hits, n_hot, &promote, &demote);
+        }),
+    )
+}
+
+/// The routing hotness to place by: fresh hits (merged into what is
+/// persisted under `id`) when there are any, else the persisted vector.
+fn hotness_for(pool: &crate::nn::ExpertPool, id: &str) -> Vec<u64> {
+    let merged = pool.persist_hotness(id);
+    if merged.iter().any(|h| *h > 0) { merged } else { pool.saved_hotness(id).unwrap_or(merged) }
+}
+
+/// Every auto knob a pooled routed MoE gets: the top-k cap (lossy), then,
+/// when the pool stages onto `device`, lookahead prefetch, the miss split
+/// and hot placement (lossless, on only when measured faster).
+#[must_use]
+pub fn pooled_moe_knobs(
+    pool: &Arc<crate::nn::ExpertPool>,
+    k: usize,
+    device: &burn::tensor::Device,
+    id: &str,
+    hot_budget_bytes: u64,
+) -> Vec<(Knob, Box<dyn Fn(usize)>)> {
+    let mut knobs = vec![moe_top_k_knob(Arc::clone(pool), k)];
+    if pool.stageable() {
+        knobs.push(prefetch_knob(Arc::clone(pool)));
+        knobs.push(miss_split_knob(Arc::clone(pool), device.clone()));
+        knobs.push(hot_stage_knob(Arc::clone(pool), device.clone(), id.to_string(), hot_budget_bytes));
+    }
+    knobs
 }
 
 /// The routed-MoE top-k knob: setting `s` caps k at `k - s`, down to `k/2`.

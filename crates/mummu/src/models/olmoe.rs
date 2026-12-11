@@ -608,11 +608,12 @@ impl CausalLm for LoadedOlmoe {
                 .forward(h, shape, &cos, &sin, mask.as_ref(), kv);
             x = x.add(h);
             let h2 = layer.post_attention_layernorm.forward(x.clone());
-            x = x.add(layer.mlp.forward(
+            x = x.add(layer.mlp.forward_next(
                 h2,
                 cfg.num_experts_per_tok,
                 cfg.norm_topk_prob,
                 self.pool.as_deref().map(|pool| (pool, li)),
+                self.model.layers.get(li + 1).map(|l| &l.mlp),
             ));
         }
         let x = self.model.norm.forward(x);
@@ -818,6 +819,77 @@ mod tests {
         for (i, (a, b)) in run(&fused).iter().zip(&run(&split)).enumerate() {
             assert!((a - b).abs() < 1e-4, "logit {i}: fused {a} vs per-expert {b}");
         }
+    }
+
+    /// The pooled olmoe: lookahead prefetch and the miss split on a staging
+    /// pool leave the logits unchanged; `auto_tune` offers every pooled knob
+    /// (top-k, prefetch, miss split, hot placement) and keeps the output
+    /// acceptable.
+    #[test]
+    fn pooled_olmoe_knobs_are_lossless_and_tunable() {
+        use crate::nn::{ExpertExec, StagedExpert};
+        use crate::tier::{Precision, Tier};
+        use std::sync::Arc;
+        let device = crate::backend::cpu_device();
+        let cfg = toy_config();
+        let fused = LoadedOlmoe {
+            model: build(&cfg, true, Experts::Fused, &device),
+            config: cfg.clone(),
+            tokenizer_config: None,
+            pool: None,
+        };
+        let mut split = build(&cfg, true, Experts::PerExpert, &device);
+        split.embed_tokens = fused.model.embed_tokens.clone();
+        split.norm = fused.model.norm.clone();
+        split.lm_head = fused.model.lm_head.clone();
+        let mut rows: Vec<Vec<Arc<dyn ExpertExec>>> = Vec::new();
+        for (dst, src) in split.layers.iter_mut().zip(&fused.model.layers) {
+            dst.self_attn = src.self_attn.clone();
+            dst.input_layernorm = src.input_layernorm.clone();
+            dst.post_attention_layernorm = src.post_attention_layernorm.clone();
+            let MoeFfn::Fused(bank) = &src.mlp else { panic!("built fused") };
+            *dst.mlp.router_mut() = bank.gate.clone();
+            let member = |t: &burn::module::Param<Tensor<3>>, e: usize| {
+                let [_, out, inp] = t.dims();
+                burn::module::Param::from_tensor(t.val().narrow(0, e, 1).reshape([out, inp]).swap_dims(0, 1))
+            };
+            let tier = Tier { device: 0, precision: Precision::F32 };
+            rows.push(
+                (0..cfg.num_experts)
+                    .map(|e| {
+                        let w = ExpertWeights {
+                            gate: member(&bank.experts.gate, e),
+                            up: member(&bank.experts.up, e),
+                            down: member(&bank.experts.down, e),
+                        };
+                        Arc::new(StagedExpert::new(w, device.clone(), tier, 64)) as Arc<dyn ExpertExec>
+                    })
+                    .collect(),
+            );
+        }
+        let pool = Arc::new(ExpertPool::new(rows));
+        let pooled = LoadedOlmoe { model: split, config: cfg, tokenizer_config: None, pool: None }
+            .with_pool(Arc::clone(&pool));
+        let prompt = [3u32, 14, 15, 9, 26];
+        let run = |m: &LoadedOlmoe| {
+            let mut cache = m.new_cache();
+            m.forward(&prompt, 0, &mut cache, &device).into_data().try_to_vec::<f32>().unwrap()
+        };
+        let want = run(&fused);
+        pool.set_prefetch(true);
+        pool.set_miss_split(Some(device.clone()));
+        for (i, (a, b)) in want.iter().zip(&run(&pooled)).enumerate() {
+            assert!((a - b).abs() < 1e-4, "logit {i}: fused {a} vs pooled {b}");
+        }
+        assert!(pool.prediction_score().1 > 0, "lookahead predicted");
+        pool.set_prefetch(false);
+        pool.set_miss_split(None);
+
+        let tmp = std::env::temp_dir().join(format!("mummu-olmoe-knobs-{}", std::process::id()));
+        crate::persist::set_dir(tmp.clone());
+        let picks = pooled.auto_tune("toy", prompt.to_vec(), &device, 1 << 20).unwrap();
+        assert_eq!(picks.len(), 4, "top-k, prefetch, miss split, hot placement");
+        let _ = std::fs::remove_dir_all(tmp);
     }
 
     #[test]
@@ -1725,5 +1797,41 @@ impl LoadedOlmoe {
         );
         self.pool = Some(pool);
         self
+    }
+
+    /// Let [`crate::auto::tune_knobs`] pick, by sample quality and measured
+    /// speed, the pooled `MoE` knobs ([`crate::auto::pooled_moe_knobs`]):
+    /// routed top-k (lossy), and for a staging pool lookahead prefetch, the
+    /// miss split and hot placement onto `device` (lossless). A model
+    /// without a pool has nothing to tune (its fused bank computes every
+    /// expert whatever k is). `hot_budget_bytes` bounds the hot tier.
+    ///
+    /// # Errors
+    /// The sample fails.
+    pub fn auto_tune(
+        &self,
+        id: &str,
+        prompt: Vec<u32>,
+        device: &Device,
+        hot_budget_bytes: u64,
+    ) -> Result<Vec<usize>, String> {
+        let Some(pool) = &self.pool else {
+            return Ok(Vec::new());
+        };
+        let id = format!("olmoe-{id}");
+        let mut m = crate::auto::LmKnobs {
+            model: self,
+            sample: crate::auto::LmSample::new(prompt, crate::auto::LM_SAMPLE_STEPS),
+            device: device.clone(),
+            knobs: crate::auto::pooled_moe_knobs(
+                pool,
+                self.config.num_experts_per_tok,
+                device,
+                &id,
+                hot_budget_bytes,
+            ),
+            id,
+        };
+        crate::auto::tune_knobs(&mut m)
     }
 }

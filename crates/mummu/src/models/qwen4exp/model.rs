@@ -816,6 +816,7 @@ impl LoadedQwen4exp {
             knobs: vec![
                 crate::auto::moe_top_k_knob(pool, self.config.expert_used_count),
                 (crate::auto::Knob { name: "hot-placement".into(), settings: 2 }, Box::new(place)),
+                crate::auto::prefetch_knob(std::sync::Arc::clone(&self.pool)),
             ],
         };
         crate::auto::tune_knobs(&mut m)
@@ -890,9 +891,30 @@ impl LoadedQwen4exp {
         // then the shared pool runs the experts wherever placement put them.
         let n_exp = self.config.expert_count;
         let k = self.pool.top_k(self.config.expert_used_count);
+        let xs = host(mixed.clone());
+        if self.pool.prefetching()
+            && let Some(next) = self.model.layers.get(li + 1)
+        {
+            // Lookahead (auto knob): the next layer's router on this
+            // layer's mixed state predicts its experts; read them ahead.
+            let nl = mixed
+                .clone()
+                .reshape([b * t, e])
+                .matmul(next.router.weight.val());
+            let scores: Vec<f32> = activation::softmax(nl, 1)
+                .sum_dim(0)
+                .into_data()
+                .convert::<f32>()
+                .try_into_vec::<f32>()
+                .unwrap_or_default();
+            self.pool.predict_and_stage(li + 1, &scores, k, self.pool.prefetch_budget(), &device);
+        }
         let routed = experts::route(&logits, b * t, n_exp, k)
             .and_then(|r| experts::members(&r, n_exp))
-            .map(|m| self.pool.run_routed_host(li, &host(mixed.clone()), b * t, e, &m))
+            .map(|m| {
+                self.pool.score_ran(li, &|x| m.get(x).is_some_and(|r| !r.is_empty()));
+                self.pool.run_routed_host(li, &xs, b * t, e, &m)
+            })
             .unwrap_or_else(|err| panic!("qwen4exp layer {li} routed experts: {err}"));
         let routed = Tensor::<3>::from_data(
             TensorData::new(routed, [b, t, e]),

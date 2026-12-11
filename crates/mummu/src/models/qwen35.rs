@@ -1891,7 +1891,12 @@ impl LoadedQwen35 {
         if crate::nn::trace_layer() == Some(li) && tt == 1 {
             eprintln!("[tl] enqueue {}", crate::nn::trace_us());
         }
-        let pending = pool.run_dense_pending(li, &h2.clone().reshape([b * tt, hd]))?;
+        let xt = h2.clone().reshape([b * tt, hd]);
+        let pending = pool.run_dense_pending(li, &xt);
+        // Lookahead (auto knob): the next layer's clusters ranked by their
+        // gate energy on this hidden state, staged while this layer drains.
+        pool.lookahead_dense(li, &xt, device);
+        let pending = pending?;
         Some(move || pending.resolve())
     }
 
@@ -1973,7 +1978,9 @@ impl LoadedQwen35 {
         let skip = routed.then_some((self.ffn_skip_tau, local_energy.as_slice()));
         let remote = {
             let _s = crate::prof::scope("ffn.remote");
-            pool.run_dense(li, h2.reshape([b * tt, hd]), skip)
+            let xt = h2.reshape([b * tt, hd]);
+            pool.lookahead_dense(li, &xt, device);
+            pool.run_dense(li, xt, skip)
         };
         if let Some(remote) = remote {
             let _s = crate::prof::scope("glue.merge");

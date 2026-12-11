@@ -1171,6 +1171,24 @@ impl crate::nn::ExpertExec for BankExpert {
             .expert_ffn(self.layer, self.expert, x, rows)
             .unwrap_or_else(|e| panic!("qwen4exp layer {} expert {}: {e}", self.layer, self.expert))
     }
+    /// A file-backed bank can be read ahead: "staging" warms the page cache
+    /// for this expert's bytes on a background thread (lookahead prefetch),
+    /// so the routed read that follows hits memory instead of the disk.
+    fn stageable(&self) -> bool {
+        self.store.layers.get(self.layer).is_some_and(|b| b.gate.location().is_some())
+    }
+    fn stage(&self, _device: &burn::tensor::Device) {
+        if !self.stageable() {
+            return;
+        }
+        let (store, layer, expert) = (Arc::clone(&self.store), self.layer, self.expert);
+        std::thread::spawn(move || {
+            let b = &store.layers[layer];
+            for bank in [&b.gate, &b.up, &b.down] {
+                let _ = bank.expert_bytes(expert);
+            }
+        });
+    }
 }
 
 /// The hot tier: one expert dequantized to f32 once and kept (no churn —
