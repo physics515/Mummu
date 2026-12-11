@@ -154,35 +154,48 @@ fn finalize_rejects_a_read_before_write() {
     assert!(g.finalize().unwrap_err().contains("before any write"));
 }
 
+/// Keep-all through the expert pool is BIT-exact with the dense FFN (the
+/// whole layer runs fused): logits identical to the hand-written forward,
+/// before and after clustering into views.
 #[test]
-fn dense_moe_split_is_exact_with_every_cluster_and_settles() {
+fn keep_all_is_bit_exact_with_the_dense_ffn() {
     let device = crate::backend::cpu_device();
     let m = crate::models::qwen2::toy_for_tests(128, &device);
     let mut g = super::ingest::qwen2(&m);
-    let pool = super::moe::partition(&mut g, "", 4, &device).expect("dense FFNs split");
-    assert_eq!(pool.num_layers(), 2);
-    assert_eq!(pool.experts_per_layer(), 4);
-    let (_, set) = super::moe::knob(&g, std::sync::Arc::clone(&pool));
-    set(1); // every cluster: exact
-    parity(&reference!(&m), &g);
-    // A lossy keep-fraction still runs and changes something.
-    set(super::moe::knob(&g, pool).0.settings - 1);
-    let mut c = g.new_cache();
-    let _ = g.forward(&[3, 4, 5], 0, &mut c, &device);
-    set(1);
-    super::moe::settle(&mut g, 1, 1.0);
-    for n in &g.nodes {
-        if let Block::Ffn { dense, part } = &n.block {
-            assert!(dense.is_none() && part.is_some());
-            assert!(matches!(n.origin, Origin::Partitioned { .. }));
-        }
-    }
-    parity(&reference!(&m), &g);
-    // Settling on dense drops the clusters instead.
+    let r = reference!(&m);
+    let prompt = [3u32, 14, 15, 9, 26];
+    let exact = |g: &Graph| {
+        let (mut ca, mut cb) = (r.new_cache(), g.new_cache());
+        let a = host(r.forward(&prompt, 0, &mut ca, &device));
+        let b = host(g.forward(&prompt, 0, &mut cb, &device));
+        assert_eq!(a, b, "prefill logits differ");
+        let a = host(r.forward(&[42], 5, &mut ca, &device));
+        let b = host(g.forward(&[42], 5, &mut cb, &device));
+        assert_eq!(a, b, "decode logits differ");
+    };
+    exact(&g);
+    super::moe::partition(&mut g, "", 2);
+    let pool = super::moe::pool(&g).unwrap();
+    assert_eq!(pool.experts_per_layer(), 2);
+    exact(&g);
+}
+
+/// A lossy keep-fraction routes over the cluster views and still runs.
+#[test]
+fn lossy_keep_routes_over_views() {
+    let device = crate::backend::cpu_device();
+    let m = crate::models::qwen2::toy_for_tests(128, &device);
     let mut g = super::ingest::qwen2(&m);
-    super::moe::partition(&mut g, "", 4, &device).unwrap();
-    super::moe::settle(&mut g, 0, 1.0);
-    assert!(g.nodes.iter().all(|n| !matches!(&n.block, Block::Ffn { part: Some(_), .. })));
+    super::moe::partition(&mut g, "", 4);
+    let pool = super::moe::pool(&g).unwrap();
+    // Every view at keep 1.0 without the fused path = the dense sum
+    // (numerically, not bitwise).
+    pool.set_keep_fraction(0.7);
+    let mut c = g.new_cache();
+    let v = host(g.forward(&[3, 4, 5], 0, &mut c, &device));
+    assert!(v.iter().all(|x| x.is_finite()));
+    let (computed, offered) = pool.take_dense_rows();
+    assert!(computed <= offered && offered > 0, "the router saw rows ({computed}/{offered})");
 }
 
 fn embedding_distance(a: &[f32], b: &[f32]) -> f64 {

@@ -17,7 +17,6 @@ use burn::nn::{Embedding, LayerNorm, Linear, RmsNorm};
 
 use crate::nn::{
     ExpertPool, GatedDeltaNet, GatedDeltaNetConfig, GqaAttention, HeadShape, MoeFfn, ShortConv,
-    SwiGluMlp,
 };
 
 /// A value slot index.
@@ -112,13 +111,9 @@ pub enum Block {
         kernel: usize,
         state: usize,
     },
-    /// Dense `SwiGLU`, optionally with its experts split ([`PartFfn`]):
-    /// which of the two runs is the graph's `moe_on` switch. Onboarding
-    /// drops the loser once [`crate::auto`] has chosen.
-    Ffn {
-        dense: Option<SwiGluMlp>,
-        part: Option<PartFfn>,
-    },
+    /// A converted FFN: its row of the shared expert pool (the only FFN
+    /// path — see [`super::moe`]).
+    Ffn(PartFfn),
     /// A native mixture of experts.
     Moe {
         ffn: MoeFfn,
@@ -163,7 +158,7 @@ impl Block {
             Self::Attn { .. } => "attn",
             Self::Delta { .. } => "delta",
             Self::ShortConv { .. } => "short_conv",
-            Self::Ffn { .. } => "ffn",
+            Self::Ffn(_) => "ffn",
             Self::Moe { .. } => "moe",
             Self::Add => "add",
             Self::Mul => "mul",
@@ -225,9 +220,6 @@ pub struct Graph {
     pub eos: Vec<u32>,
     /// Trained context length, when the checkpoint says.
     pub max_positions: Option<usize>,
-    /// FFN nodes run their [`PartFfn`] (when they have one) instead of the
-    /// dense block — the dense→MoE knob.
-    pub moe_on: Arc<AtomicBool>,
     /// The static (captured) decode step is allowed — set by
     /// [`super::static_step::tune`] when it measures faster.
     pub static_on: Arc<AtomicBool>,
@@ -246,7 +238,6 @@ impl Graph {
             vocab,
             eos,
             max_positions: None,
-            moe_on: Arc::new(AtomicBool::new(false)),
             static_on: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -330,7 +321,7 @@ impl Graph {
         self.nodes
             .iter()
             .enumerate()
-            .filter(|(_, n)| matches!(n.block, Block::Ffn { .. }))
+            .filter(|(_, n)| matches!(n.block, Block::Ffn(_)))
             .map(|(i, _)| i)
             .collect()
     }

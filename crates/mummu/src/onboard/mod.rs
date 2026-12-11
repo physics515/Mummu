@@ -11,8 +11,8 @@
 //! 3. [`run`] — the one runner over a graph, with per-node state (KV,
 //!    `DeltaNet`, conv); a [`Graph`] is a [`crate::models::CausalLm`]
 //!    (speculative rollback included).
-//! 4. [`moe`] — dense → `MoE` for any graph's FFNs, judged by
-//!    [`crate::auto`].
+//! 4. [`moe`] — every dense FFN converted to experts on onboarding; the
+//!    expert pool is the only FFN path (keep-all exact).
 
 pub mod ingest;
 pub mod ir;
@@ -32,15 +32,11 @@ use burn::tensor::Device;
 pub struct Onboarded {
     pub graph: Graph,
     pub tokenizer: Option<tokenizers::Tokenizer>,
-    /// The dense→MoE decision (None when not run).
-    pub moe: Option<moe::Decision>,
 }
 
 /// Options of [`onboard_gguf`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
-    /// Offer the dense→MoE split to [`crate::auto`].
-    pub dense_moe: bool,
     /// Re-quantize the linear weights at load (Q4 = the packed GEMV/GEMM
     /// path); `Off` keeps the loader's f32.
     pub quant: crate::quant::QuantPolicy,
@@ -48,19 +44,20 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { dense_moe: true, quant: crate::quant::QuantPolicy::Q4 }
+        Self { quant: crate::quant::QuantPolicy::Q4 }
     }
 }
 
-/// Load a GGUF through its family loader, ingest it, and (per `opts`) run
-/// the dense→MoE pass. Families onboarded so far: qwen2, qwen3.
+/// Load a GGUF through its family loader and ingest it — every dense FFN
+/// converted to experts on the way ([`moe`]). Families onboarded so far:
+/// qwen2, qwen3.
 ///
 /// # Errors
-/// An unsupported architecture, a load failure, or a failing tune sample.
+/// An unsupported architecture or a load failure.
 pub fn onboard_gguf(path: &Path, device: &Device, opts: Options) -> Result<Onboarded, String> {
     let f = crate::gguf::GgufFile::open(path).map_err(|e| e.to_string())?;
     let tokenizer = crate::tokenizer::tokenizer_from_gguf(&f).ok();
-    let mut graph = match f.architecture() {
+    let graph = match f.architecture() {
         Some("qwen2") => {
             let mut m = crate::models::qwen2::load_from_gguf(path, device).map_err(|e| e.to_string())?;
             m.quantize_linears(opts.quant);
@@ -73,19 +70,7 @@ pub fn onboard_gguf(path: &Path, device: &Device, opts: Options) -> Result<Onboa
         }
         other => return Err(format!("onboard: architecture {other:?} not onboarded yet")),
     };
-    drop(f);
-    let mut decision = None;
-    if opts.dense_moe
-        && let Some(tok) = &tokenizer
-    {
-        let prompt = tok
-            .encode(crate::auto::LM_SAMPLE_TEXT, false)
-            .map_err(|e| e.to_string())?
-            .get_ids()
-            .to_vec();
-        decision = Some(moe::tune(&mut graph, &crate::auto::file_id(path), prompt, device)?);
-    }
-    Ok(Onboarded { graph, tokenizer, moe: decision })
+    Ok(Onboarded { graph, tokenizer })
 }
 
 #[cfg(test)]

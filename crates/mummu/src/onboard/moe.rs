@@ -1,214 +1,213 @@
-//! Dense → `MoE` at load, for any graph: every dense `SwiGLU` FFN node's
-//! neurons are clustered ([`crate::partition::cluster_neurons`], the same
-//! training-free `MoEfication` k-means the pack importer uses) and each
-//! cluster becomes one executor in a shared [`ExpertPool`] — so the pool's
-//! coverage router, `lookahead_dense` prefetch and hot placement apply to
-//! dense models exactly as to native experts.
+//! Dense → `MoE` on onboarding, for every graph: each dense `SwiGLU` FFN
+//! becomes one row of a shared [`ExpertPool`], and the pool is the only FFN
+//! path there is.
 //!
-//! Running every cluster is exact (a `SwiGLU` is a sum over its neurons);
-//! the router's keep-fraction below 1 skips low-energy clusters per row
-//! (lossy). Whether either is worth it is measured, not assumed:
-//! [`tune`] offers the split to [`crate::auto::tune_knobs`] as one knob
-//! (setting 0 = the dense block), which keeps it only when the sample runs
-//! faster with an acceptable output. The loser's weights are dropped.
+//! **Exact by construction.** The pool keeps the layer's own weights whole
+//! ([`ExpertPool::set_whole`]) and its experts are *views* into them — sets
+//! of neuron columns of `gate`/`up` and rows of `down`, never copies. So:
 //!
-//! Cached through [`crate::persist`]: the neuron permutation per weights id
-//! (k-means is the expensive part), and the knob's choice per weights ×
-//! machine (by `tune_knobs`). A cached "dense" choice skips the split.
+//! - no second rounding: every quantized block is the loader's own;
+//! - keep-all (the baseline every model pays) runs the whole layer as one
+//!   matmul per projection — bit-identical to the dense FFN, same weights
+//!   and summation order (a SUM of per-cluster outputs could not be: the
+//!   down projection's partials would add in another order);
+//! - lossy keep-fractions (auto's to choose — the tuning is parked until
+//!   every model is on this path) route per row over the views.
+//!
+//! [`convert`] makes the conversion with one all-neuron view per layer, so
+//! onboarding costs nothing. [`partition`] replaces the views with
+//! `MoEfication` clusters ([`crate::partition::cluster_neurons`]; balanced
+//! k-means, persisted per weights id) whole quant blocks at a time.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use burn::module::Param;
-use burn::tensor::{Device, Int, Tensor, TensorData};
+use burn::tensor::{DType, Int, Tensor, TensorData};
 
-use super::ir::{Block, Graph, Origin, PartFfn};
-use crate::auto::{FFN_KEEP_STEPS, Knob, LmKnobs, LmSample};
-use crate::nn::{DeviceExpert, ExpertExec, ExpertPool, ExpertWeights};
+use super::ir::{Block, Graph, PartFfn};
+use crate::nn::{ExpertExec, ExpertPool, ExpertWeights, SwiGluMlp};
 
-/// Bump when the clustering or the cache format changes.
-const PASS_VERSION: u32 = 1;
-/// The knob's name (part of [`crate::auto::tune_knobs`]' cache key).
-pub const KNOB_NAME: &str = "onboard-dense-moe";
-
-/// Cluster block: clusters stay whole multiples of the pack's quant block,
-/// so a split model can later be stored per-cluster quantized.
+/// Bump when the clustering or its cache format changes.
+const PASS_VERSION: u32 = 2;
+/// Neurons move between clusters in whole quant blocks (the Q4S block along
+/// the neuron axis of `gate`/`up`), so a view never splits a block.
 const CLUSTER_BLOCK: usize = 32;
 
+/// One expert: a set of neurons of a layer's whole weights.
+pub struct ClusterView {
+    whole: ExpertWeights,
+    /// Neuron indices (ascending), on the weights' device.
+    idx: Tensor<1, Int>,
+    tier: crate::tier::Tier,
+}
+
+impl ClusterView {
+    fn new(whole: &ExpertWeights, neurons: &[usize]) -> Self {
+        let device = whole.gate.val().device();
+        let v: Vec<i32> = neurons.iter().map(|&j| i32::try_from(j).expect("neuron index fits i32")).collect();
+        let idx = Tensor::<1, Int>::from_data(TensorData::new(v, [neurons.len()]), (&device, crate::backend::int_dtype(&device)));
+        let precision = match whole.gate.val().dtype() {
+            DType::QFloat(_) => crate::pack::Precision::Q4,
+            _ => crate::pack::Precision::F32,
+        };
+        Self { whole: whole.clone(), idx, tier: crate::tier::Tier { device: 0, precision } }
+    }
+
+    /// A projection's weight, float (a quantized one is read through its
+    /// own blocks: dequantized, never re-rounded).
+    fn float(p: &Param<Tensor<2>>) -> Tensor<2> {
+        let t = p.val();
+        match t.dtype() {
+            DType::QFloat(_) => t.dequantize(),
+            _ => t,
+        }
+    }
+
+    fn gate_act(&self, x: Tensor<2>) -> Tensor<2> {
+        burn::tensor::activation::silu(x.matmul(Self::float(&self.whole.gate).select(1, self.idx.clone())))
+    }
+}
+
+impl ExpertExec for ClusterView {
+    fn tier(&self) -> crate::tier::Tier {
+        self.tier
+    }
+
+    fn resident_bytes(&self) -> u64 {
+        0 // a view: the bytes belong to the layer's whole weights
+    }
+
+    fn run(&self, x: &[f32], rows: usize, hidden: usize) -> Vec<f32> {
+        let device = self.idx.device();
+        let xt = Tensor::<2>::from_data(TensorData::new(x.to_vec(), [rows, hidden]), (&device, crate::backend::float_dtype(&device)));
+        self.run_tensor(xt).into_data().convert::<f32>().try_to_vec::<f32>().expect("cluster output reads back")
+    }
+
+    fn run_tensor(&self, x: Tensor<2>) -> Tensor<2> {
+        let up = x.clone().matmul(Self::float(&self.whole.up).select(1, self.idx.clone()));
+        let act = self.gate_act(x).mul(up);
+        act.matmul(Self::float(&self.whole.down).select(0, self.idx.clone()))
+    }
+
+    fn gate_energy(&self, x: &[f32], rows: usize, hidden: usize) -> Vec<f32> {
+        let device = self.idx.device();
+        let xt = Tensor::<2>::from_data(TensorData::new(x.to_vec(), [rows, hidden]), (&device, crate::backend::float_dtype(&device)));
+        self.gate_act(xt)
+            .powf_scalar(2.0)
+            .sum_dim(1)
+            .reshape([rows])
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .expect("gate energy reads back")
+    }
+}
+
+fn whole_of(m: &SwiGluMlp) -> ExpertWeights {
+    ExpertWeights {
+        gate: m.gate_proj.weight.clone(),
+        up: m.up_proj.weight.clone(),
+        down: m.down_proj.weight.clone(),
+    }
+}
+
+fn pool_of(layers: &[ExpertWeights], views: &[Vec<Vec<usize>>]) -> Arc<ExpertPool> {
+    let slots = layers
+        .iter()
+        .zip(views)
+        .map(|(w, v)| v.iter().map(|n| Arc::new(ClusterView::new(w, n)) as Arc<dyn ExpertExec>).collect())
+        .collect();
+    let pool = Arc::new(ExpertPool::new(slots));
+    for (l, w) in layers.iter().enumerate() {
+        pool.set_whole(l, w.clone());
+    }
+    pool
+}
+
+/// Convert dense FFNs (`mlps`, in layer order) into one shared pool: one
+/// all-neuron view per layer until [`partition`] clusters them. The
+/// returned parts go into the graph's FFN nodes.
+#[must_use]
+pub fn convert(mlps: &[SwiGluMlp]) -> Vec<PartFfn> {
+    let layers: Vec<ExpertWeights> = mlps.iter().map(whole_of).collect();
+    let views: Vec<Vec<Vec<usize>>> = layers.iter().map(|w| vec![(0..w.gate.val().dims()[1]).collect()]).collect();
+    let pool = pool_of(&layers, &views);
+    (0..layers.len()).map(|layer| PartFfn { pool: Arc::clone(&pool), layer }).collect()
+}
+
+/// The pool of `g`'s FFNs (all FFN nodes share one).
+#[must_use]
+pub fn pool(g: &Graph) -> Option<Arc<ExpertPool>> {
+    g.nodes.iter().find_map(|n| match &n.block {
+        Block::Ffn(p) => Some(Arc::clone(&p.pool)),
+        _ => None,
+    })
+}
+
 fn host(t: Tensor<2>) -> Vec<f32> {
+    let t = match t.dtype() {
+        DType::QFloat(_) => t.dequantize(),
+        _ => t,
+    };
     t.into_data().convert::<f32>().try_to_vec::<f32>().expect("FFN weight reads back as f32")
 }
 
-/// The persisted neuron order of FFN `layer`, or a fresh clustering.
-fn permutation(id: &str, layer: usize, gate: &[f32], up: &[f32], hidden: usize, inter: usize, clusters: usize) -> Vec<usize> {
-    let key = format!("onboard-perm-v{PASS_VERSION}-{id}-c{clusters}-l{layer}");
-    if let Some(p) = crate::persist::read(&key)
+/// The persisted block clustering of FFN `layer`, or a fresh one: balanced
+/// k-means over whole [`CLUSTER_BLOCK`]-neuron blocks (each block's feature
+/// is its neurons' mean `gate ‖ up` vector). Returns neuron lists.
+fn clusters(id: &str, layer: usize, w: &ExpertWeights, want: usize) -> Vec<Vec<usize>> {
+    let gate = host(w.gate.val());
+    let up = host(w.up.val());
+    let inter = w.gate.val().dims()[1];
+    let hidden = gate.len() / inter;
+    let blocks = inter / CLUSTER_BLOCK;
+    let count = crate::partition::cluster_count(blocks, want, 1);
+    let key = format!("onboard-blocks-v{PASS_VERSION}-{id}-c{count}-l{layer}");
+    let perm = crate::persist::read(&key)
         .and_then(|s| serde_json::from_str::<Vec<usize>>(&s).ok())
-        .filter(|p| p.len() == inter)
-    {
-        return p;
-    }
-    let (perm, _) = crate::partition::cluster_neurons(gate, up, hidden, inter, clusters, layer as u64);
-    if !id.is_empty()
-        && let Ok(s) = serde_json::to_string(&perm)
-    {
-        crate::persist::write(&key, &s);
-    }
-    perm
+        .filter(|p| p.len() == blocks)
+        .unwrap_or_else(|| {
+            // Mean feature per block.
+            let mean = |m: &[f32]| -> Vec<f32> {
+                let mut out = vec![0f32; hidden * blocks];
+                for h in 0..hidden {
+                    for b in 0..blocks {
+                        let row = &m[h * inter + b * CLUSTER_BLOCK..h * inter + (b + 1) * CLUSTER_BLOCK];
+                        out[h * blocks + b] = row.iter().sum::<f32>() / CLUSTER_BLOCK as f32;
+                    }
+                }
+                out
+            };
+            let (perm, _) = crate::partition::cluster_neurons(&mean(&gate), &mean(&up), hidden, blocks, count, layer as u64);
+            if !id.is_empty()
+                && let Ok(s) = serde_json::to_string(&perm)
+            {
+                crate::persist::write(&key, &s);
+            }
+            perm
+        });
+    perm.chunks(blocks / count)
+        .map(|bs| {
+            let mut n: Vec<usize> = bs.iter().flat_map(|&b| b * CLUSTER_BLOCK..(b + 1) * CLUSTER_BLOCK).collect();
+            n.sort_unstable();
+            n
+        })
+        .collect()
 }
 
-/// Split every dense FFN node of `g` into clusters (kept beside the dense
-/// block until [`settle`]); returns the shared pool, or `None` when the
-/// graph has no dense FFN. `id` keys the permutation cache (empty: no
-/// caching). Nodes start on the dense path (`g.moe_on` is left as is).
-///
-/// # Panics
-/// A weight fails to read back.
-pub fn partition(g: &mut Graph, id: &str, want_clusters: usize, device: &Device) -> Option<Arc<ExpertPool>> {
+/// Cluster every FFN of `g` into about `want` experts per layer (views
+/// over whole quant blocks) — what a lossy keep-fraction routes over.
+/// Keep-all is unchanged (the whole layer, fused). `id` keys the cache.
+pub fn partition(g: &mut Graph, id: &str, want: usize) {
     let ffns = g.ffn_nodes();
-    let mut slots: Vec<Vec<Arc<dyn ExpertExec>>> = Vec::with_capacity(ffns.len());
-    for (layer, &ni) in ffns.iter().enumerate() {
-        let Block::Ffn { dense: Some(m), .. } = &g.nodes[ni].block else {
-            return None;
-        };
-        // A packed (quantized) FFN is clustered in f32 and each cluster
-        // re-packed at Q4 — the same packed GEMV/GEMM path the dense block
-        // runs on, so the two are compared like for like.
-        let packed = matches!(m.gate_proj.weight.val().dtype(), burn::tensor::DType::QFloat(_));
-        let float = |w: Tensor<2>| if packed { w.dequantize() } else { w };
-        let gate_w = float(m.gate_proj.weight.val()); // [hidden, inter]
-        let up_w = float(m.up_proj.weight.val());
-        let down_w = float(m.down_proj.weight.val()); // [inter, hidden]
-        let [hidden, inter] = gate_w.dims();
-        let clusters = crate::partition::cluster_count(inter, want_clusters, CLUSTER_BLOCK);
-        let perm = permutation(id, layer, &host(gate_w.clone()), &host(up_w.clone()), hidden, inter, clusters);
-        let span = inter / clusters;
-        let row: Vec<Arc<dyn ExpertExec>> = perm
-            .chunks(span)
-            .map(|cols| {
-                let idx: Vec<i32> = cols.iter().map(|&j| i32::try_from(j).expect("neuron index fits i32")).collect();
-                let idx = Tensor::<1, Int>::from_data(
-                    TensorData::new(idx, [cols.len()]),
-                    (device, crate::backend::int_dtype(device)),
-                );
-                let pack = |w: Tensor<2>| {
-                    let q = crate::quant::QuantPolicy::Q4;
-                    Param::from_tensor(if packed && q.eligible(&w.dims()) { crate::quant::quantize_weight(q, w) } else { w })
-                };
-                let weights = ExpertWeights {
-                    gate: pack(gate_w.clone().select(1, idx.clone())),
-                    up: pack(up_w.clone().select(1, idx.clone())),
-                    down: pack(down_w.clone().select(0, idx)),
-                };
-                let bytes = (3 * hidden * cols.len() * if packed { 1 } else { 4 }) as u64;
-                Arc::new(DeviceExpert {
-                    weights,
-                    device: device.clone(),
-                    tier: crate::tier::Tier {
-                        device: 0,
-                        precision: if packed { crate::pack::Precision::Q4 } else { crate::pack::Precision::F32 },
-                    },
-                    bytes,
-                    native_ok: std::sync::atomic::AtomicBool::new(true),
-                }) as Arc<dyn ExpertExec>
-            })
-            .collect();
-        slots.push(row);
+    let Some(old) = pool(g) else { return };
+    let layers: Vec<ExpertWeights> = (0..old.num_layers())
+        .map(|l| old.whole_weights(l).expect("a converted layer keeps its whole weights"))
+        .collect();
+    let views: Vec<Vec<Vec<usize>>> = layers.iter().enumerate().map(|(l, w)| clusters(id, l, w, want)).collect();
+    let pool = pool_of(&layers, &views);
+    pool.set_keep_fraction(old.keep_fraction());
+    for (l, &ni) in ffns.iter().enumerate() {
+        g.nodes[ni].block = Block::Ffn(PartFfn { pool: Arc::clone(&pool), layer: l });
     }
-    if slots.is_empty() {
-        return None;
-    }
-    let pool = Arc::new(ExpertPool::new(slots));
-    for (layer, &ni) in ffns.iter().enumerate() {
-        if let Block::Ffn { part, .. } = &mut g.nodes[ni].block {
-            *part = Some(PartFfn { pool: Arc::clone(&pool), layer });
-        }
-    }
-    Some(pool)
-}
-
-/// The dense→MoE knob over `g`'s switch and `pool`: setting 0 runs the
-/// dense blocks; setting `s ≥ 1` runs the clusters at router keep-fraction
-/// [`FFN_KEEP_STEPS`]`[s - 1]` (1 = every cluster, exact).
-#[must_use]
-pub fn knob(g: &Graph, pool: Arc<ExpertPool>) -> (Knob, Box<dyn Fn(usize)>) {
-    let on = Arc::clone(&g.moe_on);
-    (
-        Knob { name: KNOB_NAME.into(), settings: 1 + FFN_KEEP_STEPS.len() },
-        Box::new(move |s| {
-            on.store(s > 0, Ordering::Relaxed);
-            pool.set_keep_fraction(FFN_KEEP_STEPS[s.saturating_sub(1).min(FFN_KEEP_STEPS.len() - 1)]);
-        }),
-    )
-}
-
-/// Keep what `setting` chose and drop the other copy of the FFN weights:
-/// setting 0 drops the clusters; any other drops the dense blocks and
-/// marks the nodes [`Origin::Partitioned`] with `score`.
-pub fn settle(g: &mut Graph, setting: usize, score: f32) {
-    g.moe_on.store(setting > 0, Ordering::Relaxed);
-    for n in &mut g.nodes {
-        if let Block::Ffn { dense, part } = &mut n.block {
-            if part.is_none() {
-                continue;
-            }
-            if setting == 0 {
-                *part = None;
-            } else {
-                *dense = None;
-                n.origin = Origin::Partitioned { score };
-            }
-        }
-    }
-}
-
-/// What [`tune`] decided.
-#[derive(Debug, Clone)]
-pub struct Decision {
-    /// The knob's setting (0 = dense kept).
-    pub setting: usize,
-    /// Router keep-fraction when split.
-    pub keep: Option<f32>,
-    /// Whether the choice came from the persist cache.
-    pub cached: bool,
-    /// Wall time of the partition + search.
-    pub secs: f64,
-}
-
-/// Dense→MoE for any graph: partition, let [`crate::auto`] judge the split
-/// against the dense blocks on an LM sample (`prompt`), keep the winner.
-/// `id` is the weights id (see [`crate::auto::file_id`]).
-///
-/// # Errors
-/// The sample fails.
-pub fn tune(g: &mut Graph, id: &str, prompt: Vec<u32>, device: &Device) -> Result<Decision, String> {
-    let started = std::time::Instant::now();
-    let key = format!("knob-onboard-v{PASS_VERSION}-{id}-{}-{KNOB_NAME}", crate::persist::cpu_fingerprint());
-    // A cached "dense" needs no clusters at all.
-    if crate::persist::read(&key).is_some_and(|v| v.split_whitespace().next() == Some("0")) {
-        return Ok(Decision { setting: 0, keep: None, cached: true, secs: started.elapsed().as_secs_f64() });
-    }
-    let Some(pool) = partition(g, id, crate::partition::DEFAULT_CLUSTERS, device) else {
-        return Ok(Decision { setting: 0, keep: None, cached: false, secs: started.elapsed().as_secs_f64() });
-    };
-    let picks = {
-        let k = knob(g, Arc::clone(&pool));
-        let mut m = LmKnobs {
-            model: &*g,
-            id: format!("onboard-v{PASS_VERSION}-{id}"),
-            sample: LmSample::new(prompt, crate::auto::LM_SAMPLE_STEPS),
-            device: device.clone(),
-            knobs: vec![k],
-        };
-        crate::auto::tune_knobs(&mut m)?
-    };
-    // `tune_knobs` persisted the pick under the same key read above.
-    let setting = picks.first().copied().unwrap_or(0);
-    settle(g, setting, 1.0);
-    Ok(Decision {
-        setting,
-        keep: (setting > 0).then(|| FFN_KEEP_STEPS[setting - 1]),
-        cached: false,
-        secs: started.elapsed().as_secs_f64(),
-    })
 }

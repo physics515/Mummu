@@ -138,15 +138,14 @@ impl Graph {
     /// Can this graph take the static step on `device`? A causal LM whose
     /// state is attention KV and device-side `DeltaNet` only (a short conv
     /// and the fused host `DeltaNet` step have no static form yet), with
-    /// uniform attention, every weight on `device`, no active FFN split
-    /// (its router reads back), and the auto verdict ([`Self::static_on`])
+    /// uniform attention, every weight on `device`, FFN at keep-all
+    /// (a lossy router reads back), and the auto verdict ([`Self::static_on`])
     /// not off.
     #[must_use]
     pub fn static_ok(&self, device: &Device) -> bool {
         let host_delta = crate::flex::gdn::enabled() && crate::backend::is_flex(device);
         self.modality == Modality::CausalLm
             && self.static_on.load(Ordering::Relaxed)
-            && !self.moe_on.load(Ordering::Relaxed)
             && !crate::nn::refarith::enabled()
             && self.static_kv_shape().is_some()
             && self.state.iter().all(|k| match k {
@@ -157,6 +156,9 @@ impl Graph {
             && self.nodes.iter().all(|n| match &n.block {
                 Block::Embed(e) => e.weight.val().device() == *device,
                 Block::Moe { .. } => false,
+                // Keep-all runs the whole layer as tensors (capturable); a
+                // lossy keep-fraction routes on the host.
+                Block::Ffn(p) => p.pool.keep_fraction() >= 1.0 && p.pool.has_whole(p.layer),
                 _ => true,
             })
     }

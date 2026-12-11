@@ -3,25 +3,45 @@
 //! handed to the nodes (a module clone shares its tensors; nothing is
 //! copied).
 
+use std::sync::Arc;
+
 use burn::nn::{Embedding, Linear, RmsNorm};
 
 use super::ir::{AttnKind, Block, Graph, Head, Modality, Origin, Rope, StateKind};
 use crate::models::qwen2::LoadedQwen2;
 use crate::models::minilm::LoadedMiniLm;
 use crate::models::qwen3::{LoadedQwen3, Qwen3, Qwen3Config};
-use crate::nn::{GqaAttention, HeadShape, SwiGluMlp};
+use crate::nn::{ExpertPool, MoeFfn, GatedDeltaNet, GatedDeltaNetConfig, GqaAttention, HeadShape, ShortConv, SwiGluMlp};
 
 /// The residual stream.
 const X: usize = 0;
 /// The branch being computed.
 const H: usize = 1;
 
-/// One pre-norm decoder layer: `x += attn(norm(x)); x += ffn(norm(x))`.
+/// The token mixer of a pre-norm layer.
+enum Mixer {
+    Attn(GqaAttention),
+    /// LFM2's double-gated short conv, kernel length.
+    Conv(ShortConv, usize),
+    /// Gated `DeltaNet` linear attention (Qwen3.5).
+    Delta(GatedDeltaNet, GatedDeltaNetConfig),
+}
+
+/// One pre-norm decoder layer: `x += mixer(norm(x)); x += ffn(norm(x))`.
 struct PreNormLayer {
     attn_norm: RmsNorm,
-    attn: GqaAttention,
+    attn: Mixer,
     ffn_norm: RmsNorm,
-    ffn: SwiGluMlp,
+    ffn: Ffn,
+}
+
+/// The FFN of a pre-norm layer.
+enum Ffn {
+    /// Dense `SwiGLU` — converted to experts on ingest.
+    Dense(SwiGluMlp),
+    /// A checkpoint's own `MoE` (router + experts), its expert compute in
+    /// the model's [`crate::nn::ExpertPool`] row when it has one.
+    Moe { ffn: MoeFfn, top_k: usize, norm_topk_prob: bool, pool: Option<(Arc<ExpertPool>, usize)> },
 }
 
 /// A pre-norm GQA + `SwiGLU` decoder (the Qwen2/Qwen3/Llama family).
@@ -33,6 +53,8 @@ struct PreNormDecoder {
     head: Option<Option<Linear>>,
     shape: HeadShape,
     theta: f32,
+    /// Rotated dims per head (`head_dim` unless partial RoPE).
+    rope_dim: usize,
     hidden: usize,
     vocab: usize,
     eos: Vec<u32>,
@@ -45,26 +67,42 @@ impl PreNormDecoder {
         let mut g = Graph::new(modality, self.hidden, self.vocab, self.eos);
         g.max_positions = self.max_positions;
         g.push(Block::Embed(self.embed), &[], X, Origin::Exact);
-        let rope = Rope { dim: self.shape.head_dim, theta: self.theta };
+        let rope = Rope { dim: if self.rope_dim == 0 { self.shape.head_dim } else { self.rope_dim }, theta: self.theta };
+        let mlps: Vec<SwiGluMlp> = self
+            .layers
+            .iter()
+            .filter_map(|l| match &l.ffn {
+                Ffn::Dense(m) => Some(m.clone()),
+                Ffn::Moe { .. } => None,
+            })
+            .collect();
+        let mut parts = super::moe::convert(&mlps).into_iter();
         for l in self.layers {
-            let state = g.new_state(StateKind::Kv);
             g.push(Block::RmsNorm(l.attn_norm), &[X], H, Origin::Exact);
-            g.push(
-                Block::Attn {
-                    attn: l.attn,
+            let mixer = match l.attn {
+                Mixer::Attn(attn) => Block::Attn {
+                    attn,
                     kind: AttnKind::Causal,
                     shape: self.shape,
                     rope: Some(rope),
                     output_gate: false,
-                    state,
+                    state: g.new_state(StateKind::Kv),
                 },
-                &[H],
-                H,
-                Origin::Exact,
-            );
+                Mixer::Conv(conv, kernel) => Block::ShortConv { conv, kernel, state: g.new_state(StateKind::Conv) },
+                Mixer::Delta(net, cfg) => Block::Delta { net, cfg, state: g.new_state(StateKind::Delta) },
+            };
+            g.push(mixer, &[H], H, Origin::Exact);
             g.push(Block::Add, &[X, H], X, Origin::Exact);
             g.push(Block::RmsNorm(l.ffn_norm), &[X], H, Origin::Exact);
-            g.push(Block::Ffn { dense: Some(l.ffn), part: None }, &[H], H, Origin::Exact);
+            match l.ffn {
+                Ffn::Dense(_) => {
+                    let part = parts.next().expect("one part per dense FFN");
+                    g.push(Block::Ffn(part), &[H], H, Origin::Partitioned { score: 1.0 });
+                }
+                Ffn::Moe { ffn, top_k, norm_topk_prob, pool } => {
+                    g.push(Block::Moe { ffn, top_k, norm_topk_prob, pool }, &[H], H, Origin::Exact);
+                }
+            }
             g.push(Block::Add, &[X, H], X, Origin::Exact);
         }
         g.push(Block::RmsNorm(self.norm), &[X], X, Origin::Exact);
@@ -88,9 +126,9 @@ pub fn qwen2(m: &LoadedQwen2) -> Graph {
             .iter()
             .map(|l| PreNormLayer {
                 attn_norm: l.input_layernorm.clone(),
-                attn: l.self_attn.clone(),
+                attn: Mixer::Attn(l.self_attn.clone()),
                 ffn_norm: l.post_attention_layernorm.clone(),
-                ffn: l.mlp.clone(),
+                ffn: Ffn::Dense(l.mlp.clone()),
             })
             .collect(),
         norm: m.model.norm.clone(),
@@ -101,6 +139,7 @@ pub fn qwen2(m: &LoadedQwen2) -> Graph {
             head_dim: c.head_dim,
         },
         theta: c.rope_theta,
+        rope_dim: 0, // = head_dim
         hidden: c.hidden_size,
         vocab: c.vocab_size,
         eos: c.eos_token_id.to_vec(),
@@ -127,9 +166,9 @@ pub fn qwen3_stack(model: &Qwen3, c: &Qwen3Config, lm: bool) -> Graph {
             .iter()
             .map(|l| PreNormLayer {
                 attn_norm: l.input_layernorm.clone(),
-                attn: l.self_attn.clone(),
+                attn: Mixer::Attn(l.self_attn.clone()),
                 ffn_norm: l.post_attention_layernorm.clone(),
-                ffn: l.mlp.clone(),
+                ffn: Ffn::Dense(l.mlp.clone()),
             })
             .collect(),
         norm: model.norm.clone(),
@@ -140,6 +179,7 @@ pub fn qwen3_stack(model: &Qwen3, c: &Qwen3Config, lm: bool) -> Graph {
             head_dim: c.head_dim,
         },
         theta: c.rope_theta,
+        rope_dim: 0, // = head_dim
         hidden: c.hidden_size,
         vocab: c.vocab_size,
         eos: c.eos_token_id.to_vec(),
@@ -190,4 +230,121 @@ pub fn minilm(m: &LoadedMiniLm) -> Graph {
     }
     g.finalize().expect("the BERT graph is well-formed");
     g
+}
+
+/// An LFM2 hybrid (attention + double-gated short conv layers, tied head)
+/// as a graph (shares `m`'s weights).
+#[must_use]
+pub fn lfm2(m: &crate::models::lfm2::LoadedLfm2) -> Graph {
+    let c = &m.config;
+    PreNormDecoder {
+        embed: m.model.embed_tokens.clone(),
+        layers: m
+            .model
+            .layers
+            .iter()
+            .map(|l| PreNormLayer {
+                attn_norm: l.operator_norm.clone(),
+                attn: match (&l.conv, &l.self_attn) {
+                    (Some(conv), None) => Mixer::Conv(conv.clone(), c.conv_l_cache),
+                    (None, Some(attn)) => Mixer::Attn(attn.clone()),
+                    _ => unreachable!("an LFM2 layer has exactly one mixer"),
+                },
+                ffn_norm: l.ffn_norm.clone(),
+                ffn: Ffn::Dense(l.feed_forward.clone()),
+            })
+            .collect(),
+        norm: m.model.embedding_norm.clone(),
+        head: Some(None),
+        shape: HeadShape {
+            num_heads: c.num_attention_heads,
+            num_kv_heads: c.num_key_value_heads,
+            head_dim: c.head_dim(),
+        },
+        theta: c.rope_theta,
+        rope_dim: 0, // = head_dim
+        hidden: c.hidden_size,
+        vocab: c.vocab_size,
+        eos: c.eos_token_id.to_vec(),
+        max_positions: c.max_position_embeddings,
+    }
+    .into_graph()
+}
+
+/// A Qwen3.5 hybrid (gated attention with partial `RoPE` + Gated `DeltaNet`
+/// layers) as a graph. The plain checkpoint only: no Hadamard folds, no
+/// remote FFN pool (those stay on the model's private path for now).
+#[must_use]
+pub fn qwen35(m: &crate::models::qwen35::LoadedQwen35) -> Graph {
+    let c = &m.config;
+    PreNormDecoder {
+        embed: m.model.embed_tokens.clone(),
+        layers: m
+            .model
+            .layers
+            .iter()
+            .map(|l| PreNormLayer {
+                attn_norm: l.input_norm.clone(),
+                attn: match (&l.self_attn, &l.linear_attn) {
+                    (Some(a), None) => Mixer::Attn(a.clone()),
+                    (None, Some(d)) => Mixer::Delta(d.clone(), c.gdn()),
+                    _ => unreachable!("a qwen35 layer has exactly one mixer"),
+                },
+                ffn_norm: l.post_attn_norm.clone(),
+                ffn: Ffn::Dense(l.mlp.clone()),
+            })
+            .collect(),
+        norm: m.model.norm.clone(),
+        head: Some(m.model.lm_head.clone()),
+        shape: c.head_shape(),
+        theta: c.rope_theta,
+        rope_dim: c.rope_dim,
+        hidden: c.hidden_size,
+        vocab: c.vocab_size,
+        eos: c.eos_token_id.to_vec(),
+        max_positions: None,
+    }
+    .into_graph()
+}
+
+/// An `OLMoE` checkpoint (GQA with q/k norm + a softmax top-k `MoE`) as a
+/// graph. Its experts stay where the loader put them — in the model's
+/// [`ExpertPool`] when it has one.
+#[must_use]
+pub fn olmoe(m: &crate::models::olmoe::LoadedOlmoe) -> Graph {
+    let c = &m.config;
+    PreNormDecoder {
+        embed: m.model.embed_tokens.clone(),
+        layers: m
+            .model
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(li, l)| PreNormLayer {
+                attn_norm: l.input_layernorm.clone(),
+                attn: Mixer::Attn(l.self_attn.clone()),
+                ffn_norm: l.post_attention_layernorm.clone(),
+                ffn: Ffn::Moe {
+                    ffn: l.mlp.clone(),
+                    top_k: c.num_experts_per_tok,
+                    norm_topk_prob: c.norm_topk_prob,
+                    pool: m.pool.as_ref().map(|p| (Arc::clone(p), li)),
+                },
+            })
+            .collect(),
+        norm: m.model.norm.clone(),
+        head: Some(m.model.lm_head.clone()),
+        shape: HeadShape {
+            num_heads: c.num_attention_heads,
+            num_kv_heads: c.num_key_value_heads,
+            head_dim: c.head_dim(),
+        },
+        theta: c.rope_theta,
+        rope_dim: 0, // = head_dim
+        hidden: c.hidden_size,
+        vocab: c.vocab_size,
+        eos: c.eos_token_id.to_vec(),
+        max_positions: None,
+    }
+    .into_graph()
 }

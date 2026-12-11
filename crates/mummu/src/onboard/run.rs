@@ -2,8 +2,6 @@
 //! per-node decode state ([`GraphCache`]), and is the [`CausalLm`] every
 //! onboarded model decodes through.
 
-use std::sync::atomic::Ordering;
-
 use burn::tensor::{Device, Int, Tensor, TensorData};
 
 use super::ir::{AttnKind, Block, Graph, Head, Modality, StateKind};
@@ -156,9 +154,8 @@ impl Graph {
     /// One walk over the nodes, dynamic or static (see [`Exec`]).
     pub(super) fn walk(&self, cx: &mut Exec<'_>, device: &Device, until: &Until) -> Result<Tensor<2>, Tensor<3>> {
         let mut slots: Vec<Option<Tensor<3>>> = vec![None; self.num_slots];
-        let moe_on = self.moe_on.load(Ordering::Relaxed);
         let mut last = 0;
-        for n in &self.nodes {
+        for (ni, n) in self.nodes.iter().enumerate() {
             let mut arg = |k: usize| -> Tensor<3> {
                 let s = n.inputs[k];
                 if n.take[k] {
@@ -239,22 +236,20 @@ impl Graph {
                     }
                     Exec::Static { .. } => unreachable!("static_ok refuses conv state"),
                 },
-                Block::Ffn { dense, part } => match dense {
-                    Some(m) if !(moe_on && part.is_some()) => m.forward(arg(0)),
-                    _ => {
-                        let p = part.as_ref().expect("an FFN node holds a dense block or a partition");
-                        let x = arg(0);
-                        let [b, tt, h] = x.dims();
-                        let xt = x.reshape([b * tt, h]);
-                        p.pool.lookahead_dense(p.layer, &xt, device);
-                        p.pool
-                            .run_dense(p.layer, xt, None)
-                            .expect("a partitioned FFN has clusters")
-                            .reshape([b, tt, h])
-                    }
-                },
+                Block::Ffn(p) => {
+                    let x = arg(0);
+                    let [b, tt, h] = x.dims();
+                    let xt = x.reshape([b * tt, h]);
+                    p.pool.lookahead_dense(p.layer, &xt, device);
+                    p.pool.run_dense(p.layer, xt, None).expect("a converted FFN has experts").reshape([b, tt, h])
+                }
                 Block::Moe { ffn, top_k, norm_topk_prob, pool } => {
-                    ffn.forward(arg(0), *top_k, *norm_topk_prob, pool.as_ref().map(|(p, l)| (&**p, *l)))
+                    // The next MoE's router, for the pool's lookahead prefetch.
+                    let next = self.nodes[ni + 1..].iter().find_map(|m| match &m.block {
+                        Block::Moe { ffn, .. } => Some(ffn),
+                        _ => None,
+                    });
+                    ffn.forward_next(arg(0), *top_k, *norm_topk_prob, pool.as_ref().map(|(p, l)| (&**p, *l)), next)
                 }
                 Block::Add => arg(0).add(arg(1)),
                 Block::Mul => arg(0).mul(arg(1)),
@@ -369,5 +364,24 @@ pub fn forward_kv(g: &Graph, ids: &[u32], past: usize, cache: &mut Vec<LayerKv>,
         NodeState::Kv(kv) => kv,
         _ => unreachable!("checked above"),
     }));
+    out
+}
+
+/// [`CausalLm::forward`] of `g` over a model's own per-layer cache type:
+/// its entries are moved into the graph's state (`into`) and back out
+/// (`back`) — no copy — so callers keep their cache types.
+pub fn forward_mapped<C>(
+    g: &Graph,
+    ids: &[u32],
+    past: usize,
+    cache: &mut Vec<C>,
+    device: &Device,
+    into: impl Fn(C) -> NodeState,
+    back: impl Fn(NodeState) -> C,
+) -> Tensor<2> {
+    assert_eq!(cache.len(), g.state.len(), "forward: cache has {} entries, graph {}", cache.len(), g.state.len());
+    let mut gc = GraphCache { states: cache.drain(..).map(into).collect() };
+    let out = g.forward(ids, past, &mut gc, device);
+    cache.extend(gc.states.into_iter().map(back));
     out
 }

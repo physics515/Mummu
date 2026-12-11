@@ -121,14 +121,13 @@ fn real_qwen2_graph_parity_speed_and_probes() {
 
 #[test]
 #[ignore = "needs a local qwen2 GGUF (MUMMU_GGUF_PATH)"]
-fn real_qwen2_dense_moe_through_auto() {
+fn real_qwen2_onboarded_moe_probes() {
     let Some(path) = gguf() else { return };
     let device = mummu::backend::cpu_device();
-    // MUMMU_AUTO=trace prints the per-setting distance and times.
     let t = Instant::now();
     let ob = mummu::onboard::onboard_gguf(&path, &device, mummu::onboard::Options::default()).expect("onboard");
-    eprintln!("onboard + dense→MoE decision in {:.1}s: {:?}", t.elapsed().as_secs_f64(), ob.moe);
+    eprintln!("onboard (Q4, every FFN converted to experts) in {:.1}s", t.elapsed().as_secs_f64());
     let tok = ob.tokenizer.as_ref().expect("tokenizer");
     let p = probes(&mummu::eval::run_probes(&ob.graph, tok, &device).unwrap());
-    eprintln!("probes after the decision: {}/{}", p.iter().filter(|c| **c).count(), p.len());
+    eprintln!("probes (keep-all): {}/{}", p.iter().filter(|c| **c).count(), p.len());
 }
