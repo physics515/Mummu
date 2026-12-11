@@ -39,7 +39,7 @@ use std::path::Path;
 use burn::tensor::module::{conv_transpose1d, conv1d};
 use crate::flex::conv_i8::Moments;
 use burn::tensor::ops::{ConvOptions, ConvTransposeOptions};
-use burn::tensor::{Device, FloatDType, Int, Tensor, TensorData, activation};
+use burn::tensor::{Device, Int, Tensor, TensorData, activation};
 
 /// Output sample rate.
 pub const SAMPLE_RATE: u32 = 24_000;
@@ -204,27 +204,11 @@ struct Conv {
     w: Tensor<3>,
     b: Option<Tensor<1>>,
     opt: ConvOptions<1>,
-    half: Option<Half>,
     int8: Option<crate::flex::conv_i8::QConv1d>,
     /// While calibrating: running per-input-channel `max |x|`.
     calib: Option<std::sync::Mutex<Vec<f32>>>,
     /// Calibrated per-input-channel `max |x|` (kept for export).
     amax: Option<Vec<f32>>,
-}
-
-/// f16 copies of a conv's weight and bias (see [`Kokoro::set_half_vocoder`]).
-struct Half {
-    w: Tensor<3>,
-    b: Option<Tensor<1>>,
-}
-
-impl Half {
-    fn of(w: &Tensor<3>, b: &Option<Tensor<1>>) -> Self {
-        Self {
-            w: w.clone().cast(FloatDType::F16),
-            b: b.clone().map(|b| b.cast(FloatDType::F16)),
-        }
-    }
 }
 
 impl Conv {
@@ -235,7 +219,6 @@ impl Conv {
             w: w.conv_w(p)?,
             b: bias,
             opt: ConvOptions::new([stride], [pad], [dil], 1),
-            half: None,
             int8: None,
             calib: None,
             amax: None,
@@ -244,10 +227,6 @@ impl Conv {
 
     fn same(w: &mut Weights, p: &str, k: usize, dil: usize) -> Res<Self> {
         Self::load(w, p, 1, (k * dil - dil) / 2, dil)
-    }
-
-    fn set_half(&mut self, on: bool) {
-        self.half = on.then(|| Half::of(&self.w, &self.b));
     }
 
     /// Int8 host kernel for stride-1 convs; others keep their current path.
@@ -274,7 +253,7 @@ impl Conv {
                     dil,
                     pad,
                     &a,
-                    smooth_alpha(),
+                    SMOOTH_ALPHA,
                 )
             }
             _ => crate::flex::conv_i8::QConv1d::new(&w, b.as_deref(), co, ci, k, dil, pad),
@@ -310,32 +289,17 @@ impl Conv {
             )
             .reshape([1, co, n]);
         }
-        match &self.half {
-            None => conv1d(x, self.w.clone(), self.b.clone(), self.opt.clone()),
-            Some(h) => conv1d(
-                x.cast(FloatDType::F16),
-                h.w.clone(),
-                h.b.clone(),
-                self.opt.clone(),
-            )
-            .cast(FloatDType::F32),
-        }
+        conv1d(x, self.w.clone(), self.b.clone(), self.opt.clone())
     }
 }
 
-/// SmoothQuant migration strength (`MUMMU_SMOOTH_ALPHA`, default 0.5).
-fn smooth_alpha() -> f32 {
-    std::env::var("MUMMU_SMOOTH_ALPHA")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0.5)
-}
+/// SmoothQuant migration strength.
+const SMOOTH_ALPHA: f32 = 0.5;
 
 struct ConvT {
     w: Tensor<3>,
     b: Option<Tensor<1>>,
     opt: ConvTransposeOptions<1>,
-    half: Option<Half>,
 }
 
 impl ConvT {
@@ -353,25 +317,11 @@ impl ConvT {
             w: w.conv_w(p)?,
             b: bias,
             opt: ConvTransposeOptions::new([stride], [pad], [pad_out], [1], groups),
-            half: None,
         })
     }
 
-    fn set_half(&mut self, on: bool) {
-        self.half = on.then(|| Half::of(&self.w, &self.b));
-    }
-
     fn fwd(&self, x: Tensor<3>) -> Tensor<3> {
-        match &self.half {
-            None => conv_transpose1d(x, self.w.clone(), self.b.clone(), self.opt.clone()),
-            Some(h) => conv_transpose1d(
-                x.cast(FloatDType::F16),
-                h.w.clone(),
-                h.b.clone(),
-                self.opt.clone(),
-            )
-            .cast(FloatDType::F32),
-        }
+        conv_transpose1d(x, self.w.clone(), self.b.clone(), self.opt.clone())
     }
 }
 
@@ -591,29 +541,6 @@ impl AdainResBlk {
         })
     }
 
-    fn set_int8(&mut self, on: bool) -> Res<()> {
-        self.conv1.set_int8(on)?;
-        self.conv2.set_int8(on)?;
-        if let Some(c) = &mut self.conv1x1 {
-            c.set_int8(on)?;
-        }
-        Ok(())
-    }
-
-    fn convs_mut(&mut self) -> Vec<&mut Conv> {
-        let mut v = vec![&mut self.conv1, &mut self.conv2];
-        v.extend(self.conv1x1.as_mut());
-        v
-    }
-
-    fn set_calib(&mut self, on: bool) {
-        self.conv1.set_calib(on);
-        self.conv2.set_calib(on);
-        if let Some(c) = &mut self.conv1x1 {
-            c.set_calib(on);
-        }
-    }
-
     fn fwd(&self, x: Tensor<3>, s: &Tensor<2>) -> Tensor<3> {
         let mut r = activation::leaky_relu(adain(&self.norm1, x.clone(), s), 0.2);
         if let Some(p) = &self.pool {
@@ -754,30 +681,18 @@ impl AdaInResBlock1 {
             b.alpha1.push(w.t3(&format!("{p}.alpha1.{j}"))?);
             b.alpha2.push(w.t3(&format!("{p}.alpha2.{j}"))?);
         }
+        let host = |v: &[Tensor<3>]| v.iter().map(|a| readback(a.clone())).collect::<Res<Vec<_>>>();
+        b.alpha_host = Some([host(&b.alpha1)?, host(&b.alpha2)?]);
         Ok(b)
     }
 
-    fn set_half(&mut self, on: bool) {
-        for c in self.convs1.iter_mut().chain(&mut self.convs2) {
-            c.set_half(on);
-        }
+    /// On the int8 host path once its convs are quantised.
+    fn host(&self) -> bool {
+        self.convs1[0].int8.is_some()
     }
 
-    fn set_int8(&mut self, on: bool) -> Res<()> {
-        for c in self.convs1.iter_mut().chain(&mut self.convs2) {
-            c.set_int8(on)?;
-        }
-        self.alpha_host = if on {
-            let host = |v: &[Tensor<3>]| {
-                v.iter()
-                    .map(|a| readback(a.clone()))
-                    .collect::<Res<Vec<_>>>()
-            };
-            Some([host(&self.alpha1)?, host(&self.alpha2)?])
-        } else {
-            None
-        };
-        Ok(())
+    fn convs_mut(&mut self) -> impl Iterator<Item = &mut Conv> {
+        self.convs1.iter_mut().chain(&mut self.convs2)
     }
 
     /// Int8 path on a time-major `[t][c]` host buffer with moments `st`:
@@ -820,7 +735,7 @@ impl AdaInResBlock1 {
     }
 
     fn fwd(&self, mut x: Tensor<3>, s: &Tensor<2>) -> Tensor<3> {
-        if self.alpha_host.is_some() {
+        if self.host() {
             return self.fwd_host(x, s);
         }
         for j in 0..3 {
@@ -1136,25 +1051,6 @@ impl Generator {
         out
     }
 
-    fn set_half(&mut self, on: bool) {
-        self.ups.iter_mut().for_each(|c| c.set_half(on));
-        self.noise_convs.iter_mut().for_each(|c| c.set_half(on));
-        self.resblocks
-            .iter_mut()
-            .chain(&mut self.noise_res)
-            .for_each(|r| r.set_half(on));
-        self.conv_post.set_half(on);
-    }
-
-    fn set_int8(&mut self, on: bool) -> Res<()> {
-        for r in self.resblocks.iter_mut().chain(&mut self.noise_res) {
-            r.set_int8(on)?;
-        }
-        // `conv_post` feeds `exp()` (log-magnitude) and `noise_convs.1` is
-        // 22 channels wide: both stay f32.
-        Ok(())
-    }
-
     fn fwd(&self, mut x: Tensor<3>, s: &Tensor<2>, har_src: Vec<f32>) -> Tensor<1> {
         let device = x.device();
         let bins = N_FFT / 2 + 1;
@@ -1192,7 +1088,7 @@ impl Generator {
                 x = Tensor::cat(vec![x.clone().slice([0..b, 0..c, 1..2]), x], 2);
             }
             x = x + xs;
-            if self.resblocks[3 * i].alpha_host.is_some() {
+            if self.resblocks[3 * i].host() {
                 // Int8: one readback, the three blocks on the host, one upload.
                 let [_, c, t] = x.dims();
                 let xh = to_tm(&readback(x).expect("resblock readback"), c, t);
@@ -1354,6 +1250,67 @@ pub struct Kokoro {
     device: Device,
     /// Pinned worker pool chosen by [`Self::load`]'s tune (CPU only).
     pool: Option<std::sync::Arc<rayon::ThreadPool>>,
+    /// [`crate::auto::file_id`] of the weights.
+    id: String,
+}
+
+impl crate::auto::QuantSite for Conv {
+    fn begin_calibration(&mut self) {
+        self.set_calib(true);
+    }
+
+    fn quantise(&mut self, amax: Option<Vec<f32>>) -> Result<(), String> {
+        if amax.is_some() {
+            self.amax = amax;
+        }
+        self.set_int8(true).map_err(|e| e.to_string())
+    }
+
+    fn calibration(&self) -> Option<Vec<f32>> {
+        self.amax.clone()
+    }
+}
+
+impl crate::auto::AutoModel for Kokoro {
+    fn weights_id(&self) -> String {
+        format!("kokoro-{}", self.id)
+    }
+
+    /// Five short assistant-style sentences with one `af_heart` style row.
+    fn run_sample(&self) -> Result<(), String> {
+        let style: Vec<f32> = include_bytes!("kokoro-sample-style.f32")
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        for line in include_str!("kokoro-sample-ids.txt").lines() {
+            let ids: Vec<u32> = line.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+            self.synth(&ids, &style, 1.0, None).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Stride-1 convs of the decode blocks and the vocoder. The encode block
+    /// and the F0/energy path stay fp32 (most quantisation-sensitive).
+    fn quant_sites(&mut self) -> Vec<&mut dyn crate::auto::QuantSite> {
+        let d = &mut self.decoder;
+        let mut v: Vec<&mut dyn crate::auto::QuantSite> = Vec::new();
+        for b in &mut d.decode {
+            for c in [&mut b.conv1, &mut b.conv2].into_iter().chain(b.conv1x1.as_mut()) {
+                v.push(c);
+            }
+        }
+        let g = &mut d.generator;
+        for r in g.resblocks.iter_mut().chain(&mut g.noise_res) {
+            for c in r.convs_mut() {
+                v.push(c);
+            }
+        }
+        v
+    }
+
+    fn set_pool(&mut self, pool: Option<std::sync::Arc<rayon::ThreadPool>>) {
+        self.pool = pool;
+    }
 }
 
 fn readback<const D: usize>(t: Tensor<D>) -> Res<Vec<f32>> {
@@ -1379,6 +1336,7 @@ impl Kokoro {
             decoder: Decoder::load(&mut w)?,
             device: device.clone(),
             pool: None,
+            id: String::new(),
         };
         // Unused by inference: ALBERT's pooler, InstanceNorm running stats.
         w.map.retain(|k, _| !k.starts_with("bert.pooler"));
@@ -1392,76 +1350,10 @@ impl Kokoro {
             )));
         }
         let mut m = m;
-        m.auto()?;
+        m.id = crate::auto::file_id(pth);
+        let cpu = crate::backend::is_flex(device);
+        crate::auto::tune(&mut m, cpu).map_err(KokoroError::Input)?;
         Ok(m)
-    }
-
-    /// Pick the fastest configuration for this machine, with no flags:
-    /// on the CPU, the int8 vocoder, the calibrated int8 decoder
-    /// (calibration shipped with Mummu for these weights) and a pool pinned
-    /// to the `n` fastest CPUs, `n` timed once per machine and cached
-    /// ([`crate::persist`]).
-    fn auto(&mut self) -> Res<()> {
-        if !crate::backend::is_flex(&self.device) {
-            return Ok(());
-        }
-        self.set_int8_vocoder(true)?;
-        self.set_int8_decoder_from(include_str!("kokoro-int8-calib.json"))?;
-        let ranked = crate::backend::cpus_ranked();
-        let all = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
-        let key = format!("kokoro-threads-{}", crate::persist::cpu_fingerprint());
-        let n = match crate::persist::read(&key).and_then(|v| v.trim().parse().ok()) {
-            Some(n) => n,
-            None => {
-                let n = self.tune_threads(&ranked, all)?;
-                crate::persist::write(&key, &n.to_string());
-                n
-            }
-        };
-        self.pool = Some(std::sync::Arc::new(self.pool_of(&ranked, n)?));
-        Ok(())
-    }
-
-    fn pool_of(&self, ranked: &[usize], n: usize) -> Res<rayon::ThreadPool> {
-        let cpus = ranked.iter().take(n).copied().collect();
-        crate::backend::pinned_pool(cpus, n)
-            .map_err(|e| KokoroError::Input(format!("thread pool: {e}")))
-    }
-
-    /// Time a short sentence on pools of 1..=`all` fastest CPUs (doubling,
-    /// plus each frequency-cluster boundary) and return the fastest count.
-    fn tune_threads(&mut self, ranked: &[usize], all: usize) -> Res<usize> {
-        // "Remind me to call the dentist before lunch on Friday."
-        const IDS: &[u32] = &[
-            123, 83, 55, 156, 25, 56, 46, 16, 55, 157, 51, 16, 62, 63, 16, 53, 156, 76,
-            54, 16, 81, 51, 16, 46, 156, 86, 56, 62, 102, 61, 62, 16, 44, 83, 48, 156,
-            76, 123, 16, 54, 156, 138, 56, 133, 16, 157, 76, 56, 16, 48, 123, 156, 25, 46,
-            157, 24, 4,
-        ];
-        let style = vec![0.0f32; 256];
-        let freq = |c: usize| {
-            std::fs::read_to_string(format!(
-                "/sys/devices/system/cpu/cpu{c}/cpufreq/cpuinfo_max_freq"
-            ))
-            .unwrap_or_default()
-        };
-        let mut cands: Vec<usize> = (0..).map(|i| 1usize << i).take_while(|n| *n <= all).collect();
-        cands.extend((1..ranked.len()).filter(|&i| freq(ranked[i]) != freq(ranked[i - 1])));
-        cands.push(all);
-        cands.sort_unstable();
-        cands.dedup();
-        let mut best = (f64::MAX, all);
-        for n in cands.into_iter().filter(|n| *n >= 2) {
-            self.pool = Some(std::sync::Arc::new(self.pool_of(ranked, n)?));
-            self.synth(IDS, &style, 1.0, None)?; // warm
-            let t = std::time::Instant::now();
-            self.synth(IDS, &style, 1.0, None)?;
-            let dt = t.elapsed().as_secs_f64();
-            if dt < best.0 {
-                best = (dt, n);
-            }
-        }
-        Ok(best.1)
     }
 
     /// The style row Kokoro uses for `n_tokens` phonemes (pads excluded) from
@@ -1746,115 +1638,6 @@ impl Kokoro {
         &self.device
     }
 
-    /// Run the vocoder's convolutions in f16 (activations cast in and out
-    /// per conv; norms, Snake and the STFT stay f32). On aarch64 with FEAT_FP16
-    /// burn-flex's gemm uses NEON fp16 FMLA (8 lanes, f16 accumulation); on
-    /// x86 it is emulated and slower. Off by default.
-    pub fn set_half_vocoder(&mut self, on: bool) {
-        self.decoder.generator.set_half(on);
-    }
-
-    /// Run the vocoder's residual-stack convolutions with Mummu's int8 host kernel
-    /// ([`crate::flex::conv_i8`]): int8 weights per output channel,
-    /// activations quantised per time step. CPU device only. Off by default.
-    ///
-    /// # Errors
-    /// A weight readback fails.
-    pub fn set_int8_vocoder(&mut self, on: bool) -> Res<()> {
-        self.decoder.generator.set_int8(on)
-    }
-
-    /// The int8 host kernel for the decode blocks' stride-1 convolutions
-    /// (after the durations, so these stay exact); the encode block stays
-    /// fp32. Uncalibrated this **fails the parity gate** (18.5 dB); use
-    /// [`Self::set_int8_decoder_calibrated`], which passes (22.0–27.4 dB on
-    /// the golden set, calibrated on disjoint sentences).
-    ///
-    /// # Errors
-    /// A weight readback fails.
-    pub fn set_int8_decoder(&mut self, on: bool) -> Res<()> {
-        let skip = int8_skip();
-        let d = &mut self.decoder;
-        d.encode.set_int8(on && !skip.contains(&0))?;
-        for (i, b) in d.decode.iter_mut().enumerate() {
-            b.set_int8(on && !skip.contains(&(i + 1)))?;
-        }
-        Ok(())
-    }
-
-    /// [`Self::set_int8_decoder`] calibrated: synthesise `calib` (token-id
-    /// sentences) in fp32 while recording each decoder conv's per-channel input
-    /// maxima, then quantise with SmoothQuant migration so outlier channels no
-    /// longer swamp each time step's int8 scale.
-    ///
-    /// # Errors
-    /// Synthesis or a weight readback fails.
-    pub fn set_int8_decoder_calibrated(
-        &mut self,
-        calib: &[Vec<u32>],
-        voice: &[f32],
-    ) -> Res<()> {
-        self.set_int8_decoder(false)?;
-        let d = &mut self.decoder;
-        d.encode.set_calib(true);
-        d.decode.iter_mut().for_each(|b| b.set_calib(true));
-        for ids in calib {
-            self.synth(ids, Self::style_row(voice, ids.len()), 1.0, None)?;
-        }
-        self.set_int8_decoder(true)
-    }
-
-    fn decoder_convs(&mut self) -> Vec<&mut Conv> {
-        let d = &mut self.decoder;
-        let mut v = d.encode.convs_mut();
-        for b in &mut d.decode {
-            v.extend(b.convs_mut());
-        }
-        v
-    }
-
-    /// The decoder calibration from [`Self::set_int8_decoder_calibrated`] as
-    /// JSON (per-conv channel maxima), to ship beside the weights so load
-    /// skips the calibration synthesis.
-    #[must_use]
-    pub fn int8_calibration(&mut self) -> String {
-        let a: Vec<Option<Vec<f32>>> =
-            self.decoder_convs().into_iter().map(|c| c.amax.clone()).collect();
-        serde_json::to_string(&a).expect("calibration json")
-    }
-
-    /// [`Self::set_int8_decoder_calibrated`] from saved
-    /// [`Self::int8_calibration`] JSON.
-    ///
-    /// # Errors
-    /// Bad JSON, a conv-count mismatch, or a weight readback fails.
-    pub fn set_int8_decoder_from(&mut self, json: &str) -> Res<()> {
-        let a: Vec<Option<Vec<f32>>> =
-            serde_json::from_str(json).map_err(|e| KokoroError::Input(format!("calibration: {e}")))?;
-        let convs = self.decoder_convs();
-        if a.len() != convs.len() {
-            return Err(KokoroError::Input(format!(
-                "calibration: {} convs, model has {}",
-                a.len(),
-                convs.len()
-            )));
-        }
-        for (c, m) in convs.into_iter().zip(a) {
-            c.amax = m;
-        }
-        self.set_int8_decoder(true)
-    }
-}
-
-/// Decoder blocks kept in fp32 by [`Kokoro::set_int8_decoder`]:
-/// `MUMMU_INT8_SKIP=0,4` (0 = encode, 1–4 = decode blocks). Default: the
-/// encode block, the most quantisation-sensitive (sentence 3 at 18.4 dB with
-/// it in int8, 22.9 dB without).
-fn int8_skip() -> Vec<usize> {
-    std::env::var("MUMMU_INT8_SKIP").map_or_else(
-        |_| vec![0],
-        |v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect(),
-    )
 }
 
 /// Read a Tang/kokoro-onnx voice pack: little-endian `f32`, `rows × 256`.

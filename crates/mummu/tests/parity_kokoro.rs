@@ -90,37 +90,12 @@ fn kokoro_matches_pytorch_fp32() {
     } else {
         mummu::backend::cpu_device()
     };
-    let mut model = Kokoro::load(&env("MUMMU_KOKORO_PTH"), &device).expect("load");
-    model.set_half_vocoder(std::env::var_os("MUMMU_KOKORO_HALF").is_some());
-    // Default: Mummu's own choice (int8 + calibrated decoder on the CPU).
-    // `MUMMU_KOKORO_FP32=1`: everything fp32, as a diagnostic.
-    if std::env::var_os("MUMMU_KOKORO_FP32").is_some() {
-        model.set_int8_vocoder(false).expect("fp32 vocoder");
-        model.set_int8_decoder(false).expect("fp32 decoder");
-    }
+    let model = Kokoro::load(&env("MUMMU_KOKORO_PTH"), &device).expect("load");
+    // Mummu's own choice (`mummu::auto`); `MUMMU_AUTO=off` for the plain
+    // fp32 diagnostic.
     let voice = read_voice(&env("MUMMU_KOKORO_VOICE")).expect("voice");
     let golden = env("MUMMU_KOKORO_GOLDEN");
     let ids = std::fs::read_to_string(golden.join("ids.txt")).expect("ids.txt");
-    match std::env::var("MUMMU_KOKORO_INT8_DECODER").as_deref() {
-        // `cal=PATH`: calibrate on PATH's sentences (one id list per line);
-        // keep them disjoint from the golden set.
-        Ok(v) if v.starts_with("cal=") => {
-            let cal: Vec<Vec<u32>> = std::fs::read_to_string(&v[4..])
-                .expect("calibration ids")
-                .lines()
-                .map(|l| l.split_whitespace().map(|t| t.parse().expect("id")).collect())
-                .collect();
-            model
-                .set_int8_decoder_calibrated(&cal, &voice)
-                .expect("int8 decoder (calibrated)");
-        }
-        // `json=PATH`: saved calibration.
-        Ok(v) if v.starts_with("json=") => model
-            .set_int8_decoder_from(&std::fs::read_to_string(&v[5..]).expect("calibration"))
-            .expect("int8 decoder (saved calibration)"),
-        Ok(_) => model.set_int8_decoder(true).expect("int8 decoder"),
-        Err(_) => {}
-    }
     for (i, line) in ids.lines().enumerate() {
         let ids: Vec<u32> = line
             .split_whitespace()
