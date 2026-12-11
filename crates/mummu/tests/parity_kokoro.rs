@@ -19,8 +19,11 @@
 //! runs [`Kokoro::synth_stream`] with an `N`-step first window.
 //!
 //! Gate: durations **identical** on every sentence, and the audio
-//! **acceptable** by [`mummu::auto::Output::acceptable`] (log-spectral distance
-//! ≤ 2 dB: what a listener would hear). SNR, max|Δ| and spectral convergence
+//! **intelligible**: with a Whisper checkpoint ([`mummu::eval::asr`]) each
+//! sentence's transcript may have at most 5 points more word error rate,
+//! against the reference audio's own transcript, than the reference audio
+//! has; without one, [`mummu::auto::Output::acceptable`] (log-spectral
+//! distance ≤ 2 dB). SNR, max|Δ| and spectral convergence
 //! against the reference are printed as diagnostics only.
 
 #![warn(clippy::pedantic, clippy::nursery, clippy::all)]
@@ -89,6 +92,8 @@ fn kokoro_matches_pytorch_fp32() {
     let voice = read_voice(&env("MUMMU_KOKORO_VOICE")).expect("voice");
     let golden = env("MUMMU_KOKORO_GOLDEN");
     let ids = std::fs::read_to_string(golden.join("ids.txt")).expect("ids.txt");
+    let mut wers: Vec<f64> = Vec::new();
+    let mut bad: Vec<String> = Vec::new();
     for (i, line) in ids.lines().enumerate() {
         let ids: Vec<u32> = line
             .split_whitespace()
@@ -127,10 +132,29 @@ fn kokoro_matches_pytorch_fp32() {
             got_dur.iter().sum::<i32>()
         );
         let rate = mummu::models::kokoro::SAMPLE_RATE;
-        let got = mummu::auto::Output::Audio { pcm: out.pcm.clone(), rate };
-        let base = mummu::auto::Output::Audio { pcm: want.clone(), rate };
         let lsd = mummu::auto::log_spectral_distance(&out.pcm, &want, rate);
         println!("sentence {i}: log-spectral distance {lsd:.2} dB");
+        // Intelligibility when Whisper is available: the expected text is
+        // the reference audio's own transcript, and Mummu's output may score
+        // at most 5 WER points worse against it than the reference does.
+        if let Some(w) = mummu::eval::asr() {
+            let heard = mummu::eval::transcribe(&w, &want, rate).expect("transcribe reference");
+            let said = mummu::eval::transcribe(&w, &out.pcm, rate).expect("transcribe output");
+            let (ref_wer, got_wer) = (mummu::eval::wer(&heard, &heard), mummu::eval::wer(&heard, &said));
+            println!("sentence {i}: reference heard {heard:?}");
+            println!("sentence {i}: mummu heard     {said:?}  WER {:.1} % (reference {:.1} %)", got_wer * 100.0, ref_wer * 100.0);
+            wers.push(got_wer);
+            if got_wer > ref_wer + mummu::auto::AUDIO_MAX_WER_RISE + 1e-9 {
+                bad.push(format!("sentence {i}: WER {:.1} % > reference {:.1} % + 5 points", got_wer * 100.0, ref_wer * 100.0));
+            }
+            continue;
+        }
+        let got = mummu::auto::Output::Audio { pcm: out.pcm.clone(), rate, text: None };
+        let base = mummu::auto::Output::Audio { pcm: want.clone(), rate, text: None };
         assert!(got.acceptable(&base), "sentence {i}: audio not acceptable (LSD {lsd:.2} dB)");
     }
+    if !wers.is_empty() {
+        println!("mean WER {:.1} % over {} sentences", wers.iter().sum::<f64>() / wers.len() as f64 * 100.0, wers.len());
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
 }

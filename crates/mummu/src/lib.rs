@@ -35,6 +35,7 @@ pub mod diskcache;
 /// the checkpoint's sentence-transformers files.
 ///
 pub mod embed;
+pub mod eval;
 /// Host CPU kernels: the packed-nibble Q4 GEMV at the DRAM roofline
 /// (AVX-512 VNNI) and its calibration machinery (SPEC 1).
 pub mod flex;

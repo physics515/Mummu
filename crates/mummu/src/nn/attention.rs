@@ -571,6 +571,79 @@ impl GqaAttention {
     }
 }
 
+impl GqaAttention {
+    /// Attention **without positional rotation** (absolute-position models:
+    /// Whisper, BERT-class encoders): same projections and f32 score island
+    /// as [`Self::forward`].
+    ///
+    /// With `memory == None` this is self-attention: k/v are projected from
+    /// `x` and appended to `kv` (pass a scratch `None` cache for a one-shot
+    /// encoder). With `memory == Some((k, v))` it is **cross-attention**: the
+    /// keys/values are the precomputed `[b, nkv, s, hd]` projections of an
+    /// encoder output ([`Self::project_kv`]) and `kv` is untouched.
+    pub fn forward_unrotated(
+        &self,
+        x: Tensor<3>,
+        shape: HeadShape,
+        mask: Option<&Tensor<4>>,
+        kv: &mut LayerKv,
+        memory: Option<&(Tensor<4>, Tensor<4>)>,
+    ) -> Tensor<3> {
+        let [b, t, _h] = x.dims();
+        let HeadShape {
+            num_heads: nh,
+            num_kv_heads: nkv,
+            head_dim: hd,
+        } = shape;
+        assert!(
+            nkv >= 1 && nh.is_multiple_of(nkv),
+            "GQA forward: num_heads ({nh}) must be a positive multiple of num_kv_heads ({nkv})"
+        );
+        let query = super::linear(&self.q_proj, x.clone())
+            .reshape([b, t, nh, hd])
+            .swap_dims(1, 2);
+        let ambient = query.dtype();
+        let (k_all, v_all) = match memory {
+            Some((k, v)) => (k.clone(), v.clone()),
+            None => {
+                let (k_new, v_new) = self.project_kv(x, nkv, hd);
+                kv_append(kv, k_new, v_new)
+            }
+        };
+        let group = nh / nkv;
+        let keys = repeat_kv(k_all, group);
+        let values = repeat_kv(v_all, group).cast(ambient);
+        let scale = 1.0 / f32_from_usize(hd).sqrt();
+        let mut scores = query
+            .cast(DType::F32)
+            .matmul(keys.cast(DType::F32).swap_dims(2, 3))
+            .mul_scalar(scale);
+        if let Some(mask) = mask {
+            scores = scores.add(mask.clone().cast(DType::F32));
+        }
+        let probs = activation::softmax(scores, 3).cast(ambient);
+        let ctx = probs
+            .matmul(values)
+            .swap_dims(1, 2)
+            .reshape([b, t, nh * hd]);
+        super::linear(&self.o_proj, ctx)
+    }
+
+    /// k/v projections of `x` `[b, s, hidden]` as `[b, nkv, s, hd]` each (no
+    /// rotation, no norm): the cross-attention memory of
+    /// [`Self::forward_unrotated`].
+    pub fn project_kv(&self, x: Tensor<3>, nkv: usize, hd: usize) -> (Tensor<4>, Tensor<4>) {
+        let [b, s, _] = x.dims();
+        let k = super::linear(&self.k_proj, x.clone())
+            .reshape([b, s, nkv, hd])
+            .swap_dims(1, 2);
+        let v = super::linear(&self.v_proj, x)
+            .reshape([b, s, nkv, hd])
+            .swap_dims(1, 2);
+        (k, v)
+    }
+}
+
 /// Is the half-precision KV cache on?
 ///
 /// Storage-only: scores keep their f32

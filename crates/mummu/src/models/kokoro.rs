@@ -1248,6 +1248,15 @@ impl crate::auto::QuantSite for Conv {
     }
 }
 
+/// What the lines of `kokoro-sample-ids.txt` say, in order.
+pub const SAMPLE_TEXT: [&str; 5] = [
+    "Your package was sent to the front porch this afternoon.",
+    "Remind me to call the dentist before lunch on Friday.",
+    "The meeting with the design team moved to half past three.",
+    "Battery is low, so I turned on power saving for you.",
+    "Three new messages came while you were driving home.",
+];
+
 impl crate::auto::AutoModel for Kokoro {
     fn weights_id(&self) -> String {
         format!("kokoro-{}", self.id)
@@ -1264,7 +1273,7 @@ impl crate::auto::AutoModel for Kokoro {
             let ids: Vec<u32> = line.split_whitespace().filter_map(|t| t.parse().ok()).collect();
             pcm.extend(self.synth(&ids, &style, 1.0, None).map_err(|e| e.to_string())?.pcm);
         }
-        Ok(crate::auto::Output::Audio { pcm, rate: SAMPLE_RATE })
+        Ok(crate::auto::Output::Audio { pcm, rate: SAMPLE_RATE, text: Some(SAMPLE_TEXT.join(" ")) })
     }
 
     /// Stride-1 convs of the decoder blocks (one group each) and of each

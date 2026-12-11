@@ -32,13 +32,26 @@ pub trait QuantSite {
 /// optimisation kept the output good (not closeness to any reference: each
 /// kind's measure is what a listener / reader would notice).
 pub enum Output {
-    /// Mono audio at `rate` Hz.
-    Audio { pcm: Vec<f32>, rate: u32 },
+    /// Mono audio at `rate` Hz, optionally of speech meant to say `text`.
+    /// With `text` and a Whisper checkpoint ([`crate::eval::asr`]) it is
+    /// judged by intelligibility: the transcript's word error rate may rise
+    /// at most [`AUDIO_MAX_WER_RISE`] over the full-precision run's.
+    /// Otherwise (no text, no ASR) by log-spectral distance.
+    Audio { pcm: Vec<f32>, rate: u32, text: Option<String> },
     /// Next-token logits, `vocab` per row: judged by top-1 agreement.
     Logits { rows: Vec<f32>, vocab: usize },
     /// Embeddings, `dim` per row: judged by cosine.
     Embeddings { rows: Vec<f32>, dim: usize },
+    /// Per-probe correctness of a task set ([`crate::eval::run_probes`]):
+    /// at most [`TASK_MAX_DROP`] fewer probes right than full precision.
+    Task { correct: Vec<bool> },
 }
+
+/// Largest acceptable rise in speech word error rate (absolute, 5 points).
+pub const AUDIO_MAX_WER_RISE: f64 = 0.05;
+
+/// Largest acceptable drop in correctly answered task probes.
+pub const TASK_MAX_DROP: usize = 1;
 
 /// Largest acceptable log-spectral distance (dB) for audio.
 pub const AUDIO_MAX_LSD_DB: f64 = 2.0;
@@ -54,8 +67,21 @@ impl Output {
     #[must_use]
     pub fn distance(&self, base: &Self) -> f64 {
         match (self, base) {
-            (Self::Audio { pcm: a, rate }, Self::Audio { pcm: b, .. }) => {
-                log_spectral_distance(a, b, *rate) / AUDIO_MAX_LSD_DB
+            (Self::Audio { pcm: a, rate, text }, Self::Audio { pcm: b, rate: rb, .. }) => {
+                let by_wer = text.as_deref().and_then(|t| {
+                    let w = crate::eval::asr()?;
+                    let got = crate::eval::wer(t, &crate::eval::transcribe(&w, a, *rate).ok()?);
+                    let base = crate::eval::wer(t, &crate::eval::transcribe(&w, b, *rb).ok()?);
+                    if std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace") {
+                        eprintln!("mummu::auto: WER {got:.3} vs full precision {base:.3}");
+                    }
+                    Some((got - base).max(0.0) / AUDIO_MAX_WER_RISE)
+                });
+                by_wer.unwrap_or_else(|| log_spectral_distance(a, b, *rate) / AUDIO_MAX_LSD_DB)
+            }
+            (Self::Task { correct: a }, Self::Task { correct: b }) => {
+                let n = |v: &[bool]| v.iter().filter(|c| **c).count();
+                n(b).saturating_sub(n(a)) as f64 / TASK_MAX_DROP as f64
             }
             (Self::Logits { rows: a, vocab }, Self::Logits { rows: b, .. }) => {
                 let am = |r: &[f32]| r.iter().enumerate().fold((0, f32::MIN), |m, (i, v)| if *v > m.1 { (i, *v) } else { m }).0;
