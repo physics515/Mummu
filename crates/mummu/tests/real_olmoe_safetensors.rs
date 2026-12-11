@@ -146,7 +146,10 @@ fn fused_expert_slot_is_bit_exact_against_the_raw_shard_bytes() {
     // What the loader produced, read back out of the loaded module.
     let device = Dev::default();
     let loaded = olmoe::load_from_dir(&dir, &device).expect("fused safetensors load");
-    let bank = loaded.model.layers[LAYER].mlp.experts.gate.val();
+    let mummu::nn::MoeFfn::Fused(moe) = &loaded.model.layers[LAYER].mlp else {
+        panic!("a safetensors load keeps the fused bank");
+    };
+    let bank = moe.experts.gate.val();
     let dims = bank.dims();
     println!("fused bank dims {dims:?}");
     assert_eq!(dims[0], loaded.config.num_experts, "leading expert axis");
