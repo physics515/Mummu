@@ -87,9 +87,13 @@ fn kokoro_matches_pytorch_fp32() {
     } else {
         mummu::backend::cpu_device()
     };
-    let model = Kokoro::load(&env("MUMMU_KOKORO_PTH"), &device).expect("load");
+    let mut model = Kokoro::load(&env("MUMMU_KOKORO_PTH"), &device).expect("load");
     // Mummu's own choice (`mummu::auto`); `MUMMU_AUTO=off` for the plain
-    // fp32 diagnostic.
+    // fp32 diagnostic. Compared before the output stage (it changes the
+    // level) and on the default vocoder: the fine-tuned variant is a
+    // different (listener-approved) waveform, not a reproduction.
+    model.set_post_processing(false);
+    model.set_vocoder_variant(false).expect("default vocoder");
     let voice = read_voice(&env("MUMMU_KOKORO_VOICE")).expect("voice");
     let golden = env("MUMMU_KOKORO_GOLDEN");
     let ids = std::fs::read_to_string(golden.join("ids.txt")).expect("ids.txt");
