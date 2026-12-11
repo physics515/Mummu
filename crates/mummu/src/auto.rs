@@ -188,11 +188,19 @@ pub fn tune<M: AutoModel>(m: &mut M, cpu: bool) -> Result<(), String> {
     let ranked = crate::backend::cpus_ranked();
     let all = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
     let tkey = format!("threads-{key}");
-    let n = match crate::persist::read(&tkey).and_then(|v| v.trim().parse().ok()) {
-        Some(n) => n,
-        None => {
+    // "n" or "n busy": a tune taken while the machine was loaded is
+    // provisional and is redone on a later, quiet load.
+    let cached = crate::persist::read(&tkey).and_then(|v| {
+        let mut it = v.split_whitespace();
+        let n: usize = it.next()?.parse().ok()?;
+        Some((n, it.next() == Some("busy")))
+    });
+    let n = match cached {
+        Some((n, busy)) if !busy || machine_busy(all) => n,
+        _ => {
+            let busy = machine_busy(all);
             let n = tune_threads(m, &ranked, all)?;
-            crate::persist::write(&tkey, &n.to_string());
+            crate::persist::write(&tkey, &if busy { format!("{n} busy") } else { n.to_string() });
             n
         }
     };
@@ -272,6 +280,15 @@ fn calibrate<M: AutoModel>(m: &mut M, key: &str) -> Result<(), String> {
         crate::persist::write(key, &j);
     }
     Ok(())
+}
+
+/// Is the machine loaded enough to skew timings (1-minute load average
+/// above half the CPUs)? False where unknown.
+fn machine_busy(cpus: usize) -> bool {
+    std::fs::read_to_string("/proc/loadavg")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+        .is_some_and(|l| l > cpus as f64 * 0.5)
 }
 
 fn pool_of(ranked: &[usize], n: usize) -> Result<rayon::ThreadPool, String> {
