@@ -688,6 +688,18 @@ mod tests {
         eprintln!("lfm2 toy: drafted {drafted}, kept {kept}");
     }
 
+    /// Real LFM2.5-1.2B Q4_K_M (`MUMMU_LFM2_GGUF`): hand-written forward vs graph.
+    #[test]
+    #[ignore = "needs MUMMU_LFM2_GGUF"]
+    fn real_graph_parity() {
+        let path = std::path::PathBuf::from(std::env::var_os("MUMMU_LFM2_GGUF").expect("MUMMU_LFM2_GGUF"));
+        let device = crate::backend::cpu_device();
+        let m = load_from_gguf(&path, &device).unwrap();
+        let (mut a, mut b) = (m.new_cache(), m.new_cache());
+        let prompt: Vec<u32> = vec![1, 6, 6423, 708, 1098, 856, 779, 6136, 803, 4209, 554, 7, 708, 6, 64015, 708];
+        crate::onboard::tests::real_parity("lfm2.5-1.2b q4km", &prompt, 8, |i, p| m.forward_reference(i, p, &mut a, &device), |i, p| m.forward(i, p, &mut b, &device));
+    }
+
     /// The graph forward (every FFN converted to experts, keep-all) is
     /// bit-identical to the hand-written one: prefill and decode.
     #[test]
