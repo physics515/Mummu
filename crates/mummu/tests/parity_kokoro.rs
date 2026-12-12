@@ -195,11 +195,16 @@ fn kokoro_matches_pytorch_fp32() {
 /// GEMMs sum in another order, so the two are not bit-identical (and int8
 /// rounding amplifies that); the gate is that the experts alone are as close
 /// to the PyTorch reference as the grouped run: same durations, SNR against
-/// the golden audio within 1 dB.
+/// the golden audio within 1 dB, before the output stage.
 #[test]
 #[ignore = "needs kokoro-v1_0.pth + golden files"]
 fn kokoro_experts_alone_match_grouped() {
-    let model = Kokoro::load(&env("MUMMU_KOKORO_PTH"), &mummu::backend::cpu_device()).expect("load");
+    let mut model = Kokoro::load(&env("MUMMU_KOKORO_PTH"), &mummu::backend::cpu_device()).expect("load");
+    // As in `kokoro_matches_pytorch_fp32`: before the output stage (it
+    // changes the level, which would swamp the SNR) and on the default
+    // vocoder (the fine-tuned variant is a different waveform).
+    model.set_post_processing(false);
+    model.set_vocoder_variant(false).expect("default vocoder");
     let voice = read_voice(&env("MUMMU_KOKORO_VOICE")).expect("voice");
     let golden = env("MUMMU_KOKORO_GOLDEN");
     let ids = std::fs::read_to_string(golden.join("ids.txt")).expect("ids.txt");
