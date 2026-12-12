@@ -197,7 +197,7 @@ fn speech_gate_is_sensitive() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
-/// The approved fine-tuned vocoder ([`Kokoro::set_vocoder_variant`]) on top
+/// The fine-tuned vocoder variant ([`Kokoro::set_vocoder_variant`]) on top
 /// of int8: the variant swaps convs that are already quantised, so it must
 /// re-quantise them (and rebuild their experts). Gates: the variant changes
 /// the audio, int8 + variant is no less intelligible than fp32 + variant
@@ -205,8 +205,10 @@ fn speech_gate_is_sensitive() {
 /// it off restores the int8 default vocoder's audio exactly.
 ///
 /// Absolute WER is printed, not gated. On this hard set the default vocoder
-/// is ~37 % and the variant >100 % in fp32, on `claude/integrate-vocmoe`'s
-/// own tip as well, so the ~6–7 % it was approved at was not measured here.
+/// is ~37 % and the variant >100 % even in fp32 (on
+/// `claude/integrate-vocmoe`'s own tip too); on plain sentences it is ~6 %,
+/// as when it was first scored. A real limitation of the variant: auto's
+/// speech judge keeps it off.
 #[test]
 #[ignore = "needs kokoro-v1_0.pth, a voice, a Whisper checkpoint and the kokoro-v1 asset"]
 fn vocoder_variant_after_int8() {

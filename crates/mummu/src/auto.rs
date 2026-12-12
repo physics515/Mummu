@@ -229,14 +229,6 @@ pub trait AutoModel {
     }
     /// Put knob `knob` at `setting` (`0` = exact / off).
     fn set_knob(&mut self, _knob: usize, _setting: usize) {}
-    /// Was `setting` of knob `knob` approved by a person (listened to,
-    /// read) rather than by [`Output::acceptable`]? Then [`search_knob`]
-    /// skips the quality check for it (an automatic judge may reject an
-    /// output a listener preferred) but still requires it to load
-    /// ([`Self::load_knob`]) and to be measurably faster. Default: none.
-    fn approved(&self, _knob: usize, _setting: usize) -> bool {
-        false
-    }
     /// Make `setting` of knob `knob` available (fetch its weights, …)
     /// before it is set; an error makes the setting unavailable here and
     /// it is skipped. Default: always available.
@@ -310,21 +302,17 @@ fn race<M: AutoModel>(m: &mut M, knob: usize, a: usize, b: usize) -> Result<(f64
 /// only gets worse). An acceptable one is raced against the incumbent and
 /// becomes it when [`KNOB_SPEED_MARGIN`] faster. If the mildest setting is
 /// not faster at all, the family is skipped.
-///
-/// [`AutoModel::approved`] settings are exempt from the judging: they are
-/// still tried when a milder setting was unacceptable or not faster, must
-/// load ([`AutoModel::load_knob`]) and must win the race.
+
 ///
 /// # Errors
 /// The sample fails.
 pub fn search_knob<M: AutoModel>(m: &mut M, knob: usize, settings: usize, base: &Output) -> Result<usize, String> {
     let trace = trace_on();
     let mut cur = 0;
-    // Past this, only approved settings are still tried.
+    // Past this, the family is done (each setting only gets worse).
     let mut judged_out = false;
     for s in 1..settings {
-        let approved = m.approved(knob, s);
-        if judged_out && !approved {
+        if judged_out {
             continue;
         }
         if let Err(e) = m.load_knob(knob, s) {
@@ -335,7 +323,7 @@ pub fn search_knob<M: AutoModel>(m: &mut M, knob: usize, settings: usize, base: 
         }
         m.set_knob(knob, s);
         let (_, out) = timed(m)?;
-        let d = if approved { 0.0 } else { out.distance(base) };
+        let d = out.distance(base);
         if d > 1.0 {
             if trace {
                 eprintln!("mummu::auto: knob {knob} {}: distance {d:.3} (not acceptable)", m.describe_knob(knob, s));
@@ -351,7 +339,7 @@ pub fn search_knob<M: AutoModel>(m: &mut M, knob: usize, settings: usize, base: 
                 t * 1e3,
                 m.describe_knob(knob, cur),
                 tc * 1e3,
-                if approved { "approved".to_string() } else { format!("distance {d:.3}") }
+                format!("distance {d:.3}")
             );
         }
         if t < tc * (1.0 - KNOB_SPEED_MARGIN) {
@@ -390,7 +378,7 @@ pub fn tune_knobs<M: AutoModel>(m: &mut M) -> Result<Vec<usize>, String> {
 fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>) -> Result<Vec<usize>, String> {
     let off = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0");
     let trace = trace_on();
-    let key = format!("knobs-v6-{}-{}", m.weights_id(), crate::persist::cpu_fingerprint());
+    let key = format!("knobs-v7-{}-{}", m.weights_id(), crate::persist::cpu_fingerprint());
     let all = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
     let cached = if off {
         None
@@ -796,7 +784,7 @@ pub fn tune<M: AutoModel>(m: &mut M, cpu: bool) -> Result<Tuned, String> {
     let key = format!("{}-{}", m.weights_id(), crate::persist::cpu_fingerprint());
     let ckey = format!("calib-{key}");
     let tkey = format!("threads-{key}");
-    let kkey = format!("knobs-v6-{key}");
+    let kkey = format!("knobs-v7-{key}");
     let bg = BG_POOL.with(|p| p.borrow().clone());
     if bg.is_none() && background_pending(&m.weights_id()) {
         let cached = |k: &str| crate::persist::read(k).is_some();
@@ -985,9 +973,6 @@ mod knob_tests {
         s: usize,
         bad_from: usize,
         flat: bool,
-        /// Setting a person approved, and whether it loads.
-        approved: Option<usize>,
-        loads: bool,
     }
 
     impl AutoModel for Fake {
@@ -1015,31 +1000,11 @@ mod knob_tests {
         fn set_knob(&mut self, _: usize, s: usize) {
             self.s = s;
         }
-        fn approved(&self, _: usize, s: usize) -> bool {
-            self.approved == Some(s)
-        }
-        fn load_knob(&mut self, _: usize, s: usize) -> Result<(), String> {
-            if self.approved == Some(s) && !self.loads { Err("offline".into()) } else { Ok(()) }
-        }
-    }
-
-    #[test]
-    fn approved_setting_skips_the_judge_but_must_load_and_be_faster() {
-        // Settings 2+ fail the judge; 4 was approved by a listener.
-        let mut m = Fake { s: 0, bad_from: 2, flat: false, approved: Some(4), loads: true };
-        let base = m.run_sample().unwrap();
-        assert_eq!(search_knob(&mut m, 0, 5, &base).unwrap(), 4);
-        // Not loadable: the best judged setting.
-        let mut m = Fake { s: 0, bad_from: 2, flat: false, approved: Some(4), loads: false };
-        assert_eq!(search_knob(&mut m, 0, 5, &base).unwrap(), 1);
-        // Not faster: exact.
-        let mut m = Fake { s: 0, bad_from: 1, flat: true, approved: Some(4), loads: true };
-        assert_eq!(search_knob(&mut m, 0, 5, &base).unwrap(), 0);
     }
 
     #[test]
     fn knob_search_picks_most_aggressive_acceptable_and_faster() {
-        let mut m = Fake { s: 0, bad_from: 4, flat: false, approved: None, loads: true };
+        let mut m = Fake { s: 0, bad_from: 4, flat: false };
         let base = m.run_sample().unwrap();
         assert_eq!(search_knob(&mut m, 0, 5, &base).unwrap(), 3);
         assert_eq!(m.s, 3);
@@ -1047,14 +1012,14 @@ mod knob_tests {
 
     #[test]
     fn knob_search_keeps_exact_when_not_faster() {
-        let mut m = Fake { s: 0, bad_from: 9, flat: true, approved: None, loads: true };
+        let mut m = Fake { s: 0, bad_from: 9, flat: true };
         let base = m.run_sample().unwrap();
         assert_eq!(search_knob(&mut m, 0, 5, &base).unwrap(), 0);
     }
 
     #[test]
     fn knob_search_keeps_exact_when_first_step_degrades() {
-        let mut m = Fake { s: 0, bad_from: 1, flat: false, approved: None, loads: true };
+        let mut m = Fake { s: 0, bad_from: 1, flat: false };
         let base = m.run_sample().unwrap();
         assert_eq!(search_knob(&mut m, 0, 5, &base).unwrap(), 0);
     }

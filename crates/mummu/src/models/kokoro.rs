@@ -1330,10 +1330,6 @@ impl crate::auto::AutoModel for Kokoro {
         }
     }
 
-    fn approved(&self, knob: usize, setting: usize) -> bool {
-        knob == BRANCH_KNOB && setting == BRANCH_LEVELS.len() - 1
-    }
-
     fn load_knob(&mut self, knob: usize, setting: usize) -> Result<(), String> {
         if knob == BRANCH_KNOB && setting == BRANCH_LEVELS.len() - 1 {
             self.fetch_pruned().map_err(|e| e.to_string())?;
@@ -1361,10 +1357,11 @@ impl crate::auto::AutoModel for Kokoro {
     }
 }
 
-/// `kokoro.vocoder.branch_drop` levels. The last is the variant a listener
-/// approved ([`crate::auto::AutoModel::approved`]): the kernel-11 branch
-/// dropped with the rest fine-tuned to match ([`PRUNED_ASSET`]), through
-/// the cleanup chain.
+/// `kokoro.vocoder.branch_drop` levels. The last is the fine-tuned variant:
+/// the kernel-11 branch dropped with the rest fine-tuned to match
+/// ([`PRUNED_ASSET`]), through the cleanup chain. An ordinary level: auto
+/// judges it on the sample and races it like the others. It scores ~6 %
+/// WER on plain sentences but is unintelligible on the hard eval items.
 const BRANCH_LEVELS: [&str; 4] = [
     "all branches",
     "no kernel-11 branch at stage 2",
@@ -2184,8 +2181,9 @@ impl Kokoro {
     /// full vocoder (`examples/vocoder-distill.rs`, complex-spectrum loss),
     /// with the full cleanup chain ([`crate::audio::post::Config::clean`])
     /// on its output. This is level 3 of the `kokoro.vocoder.branch_drop`
-    /// knob, which [`crate::auto`] picks by itself when it is faster on this
-    /// machine; call this to force it either way. The weights are fetched
+    /// knob, which [`crate::auto`] picks only when it passes the speech
+    /// judge on the tuning sample and is faster on this machine; call this
+    /// to force it either way. The weights are fetched
     /// on first use ([`PRUNED_ASSET`]).
     ///
     /// # Errors
