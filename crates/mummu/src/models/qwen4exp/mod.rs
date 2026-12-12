@@ -37,9 +37,11 @@
 // Forward-pass building blocks, one file each so they can be built and
 // oracle-tested independently; `model` assembles them into the causal LM.
 pub mod experts;
-pub mod hc;
+/// Re-exported from [`crate::nn::hyper`] (generic).
+pub use crate::nn::hyper as hc;
 pub mod model;
-pub mod ple;
+/// Re-exported from [`crate::nn::ple`] (generic).
+pub use crate::nn::ple;
 
 pub use model::{LoadedQwen4exp, Qwen4exp, Qwen4expCache, Qwen4expLayer, load_from_gguf};
 

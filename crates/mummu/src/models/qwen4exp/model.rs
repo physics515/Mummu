@@ -39,8 +39,8 @@ use burn::tensor::{Int, TensorData, activation};
 
 use super::Qwen4expConfig;
 use super::experts::{self, RoutedExperts};
-use super::hc::HyperConnection;
-use super::ple::{PLE_TABLE_TENSOR, PleBlock, PleConvState, PleHash, PleTable, PleWeights};
+use crate::nn::hyper::HyperConnection;
+use crate::nn::ple::{PLE_TABLE_TENSOR, PleBlock, PleConvState, PleHash, PleInput, PleTable, PleWeights};
 #[cfg(test)]
 use crate::onboard::teacher;
 use crate::gguf::GgufFile;
@@ -371,12 +371,6 @@ pub struct Qwen4exp {
     pub lm_head: Linear,
 }
 
-/// The PLE lookup half: the hash parameters and the on-disk table.
-#[derive(Debug)]
-pub struct PleInput {
-    pub hash: PleHash,
-    pub table: PleTable,
-}
 
 /// A loaded qwen4exp: trunk, config, and the on-demand stores.
 pub struct LoadedQwen4exp {

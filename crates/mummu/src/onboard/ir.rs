@@ -155,8 +155,8 @@ pub struct RoutedFfn {
 /// An n-gram per-layer embedding (PLE) block: hashed rows of an on-demand
 /// table, mixed into the residual streams through a dilated causal conv.
 pub struct PleNode {
-    pub block: crate::models::qwen4exp::ple::PleBlock,
-    pub input: Arc<crate::models::qwen4exp::model::PleInput>,
+    pub block: crate::nn::ple::PleBlock,
+    pub input: Arc<crate::nn::ple::PleInput>,
     pub state: usize,
     /// The last PLE node of the graph: it advances the hash history.
     pub advance: bool,
@@ -234,7 +234,7 @@ pub enum Block {
     /// input `[b, t, E]`, with the raw inject logits `[b, t, H]` appended
     /// on the last axis when the mixer has them (`[b, t, E + H]`; read the
     /// halves with [`Block::Narrow`] / [`Block::HcCombine`]).
-    HcMix(crate::models::qwen4exp::hc::HyperConnection),
+    HcMix(crate::nn::hyper::HyperConnection),
     /// Hyper-connection combine: inputs `(res, block_out, mix)` →
     /// `res[s] + block_out · 2·sigmoid(inject[s] / H)`, `inject` the last
     /// `H` columns of `mix`.

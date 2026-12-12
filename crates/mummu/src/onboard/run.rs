@@ -23,7 +23,7 @@ pub enum NodeState {
 /// `ngram - 1` token ids the hash reads.
 #[derive(Clone, Default)]
 pub struct PleState {
-    pub conv: Option<crate::models::qwen4exp::ple::PleConvState>,
+    pub conv: Option<crate::nn::ple::PleConvState>,
     pub history: Vec<u32>,
 }
 
@@ -483,7 +483,7 @@ impl Graph {
                     let (res, out, mix) = (arg(0), arg(1), arg(2));
                     let w = mix.dims()[2];
                     let inject = mix.narrow(2, w - streams, *streams);
-                    crate::models::qwen4exp::hc::hc_combine(res, out, inject, *streams)
+                    crate::nn::hyper::hc_combine(res, out, inject, *streams)
                 }
                 Block::Narrow { start, len } => arg(0).narrow(2, *start, *len),
                 Block::LogitSpan => {
