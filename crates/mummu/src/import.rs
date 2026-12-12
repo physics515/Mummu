@@ -549,6 +549,40 @@ pub fn weights_file(dir: &Path) -> Result<WeightsFile, ImportError> {
     Err(ImportError::MissingFile(safetensors))
 }
 
+// ---- Shared GGUF loader helpers (every GGUF-loading model) ----
+
+/// Build a device tensor from row-major f32 `values` of `shape`, cast to the
+/// backend float dtype.
+pub(crate) fn device_tensor<const D: usize>(
+    values: Vec<f32>,
+    shape: [usize; D],
+    device: &burn::tensor::Device,
+) -> burn::tensor::Tensor<D> {
+    let dtype = crate::backend::float_dtype(device);
+    burn::tensor::Tensor::from_data(burn::tensor::TensorData::new(values, shape), (device, dtype))
+}
+
+/// A 2-D **linear weight**: GGUF row-major is `[out, in]`, burn's `Linear`
+/// wants `[in, out]` — transpose on device, then quantize when the policy
+/// takes it.
+pub(crate) fn linear_weight(
+    values: Vec<f32>,
+    shape: &[usize],
+    policy: crate::quant::QuantPolicy,
+    device: &burn::tensor::Device,
+) -> Result<burn::tensor::Tensor<2>, String> {
+    let &[out, inp] = shape else {
+        return Err(format!("linear weight must be 2-D, got {shape:?}"));
+    };
+    let w = device_tensor::<2>(values, [out, inp], device).swap_dims(0, 1);
+    Ok(if policy.eligible(&[inp, out]) {
+        crate::quant::quantize_weight(policy, w)
+    } else {
+        w
+    })
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::{DequantSink, MAX_IN_MEMORY_DEQUANT_BYTES, ScratchFile};

@@ -77,7 +77,6 @@ pub enum AnyLm {
     Qwen3(qwen3::LoadedQwen3),
     Lfm2(lfm2::LoadedLfm2),
     Olmoe(olmoe::LoadedOlmoe),
-    OlmoeQ(olmoe::LoadedOlmoeQ),
     Qwen35(qwen35::LoadedQwen35),
 }
 
@@ -111,12 +110,6 @@ impl AnyLm {
                 .await
             }
             Self::Olmoe(m) => {
-                mummu::models::generate_constrained(
-                    m, prompt_ids, max_tokens, opts, device, on_token, constraint,
-                )
-                .await
-            }
-            Self::OlmoeQ(m) => {
                 mummu::models::generate_constrained(
                     m, prompt_ids, max_tokens, opts, device, on_token, constraint,
                 )
@@ -657,7 +650,9 @@ fn load_any(
                     AnyLm::Qwen2(qwen2::load_from_dir(&dir, device).map_err(|e| e.to_string())?)
                 }
                 Architecture::Qwen3 => {
-                    AnyLm::Qwen3(qwen3::load_from_dir(&dir, device).map_err(|e| e.to_string())?)
+                    let lm = qwen3::load_from_dir(&dir, device).map_err(|e| e.to_string())?;
+                    tune_qwen3_static(&lm, &tokenizer, &dir.join("config.json"), device);
+                    AnyLm::Qwen3(lm)
                 }
                 Architecture::Lfm2 => {
                     AnyLm::Lfm2(lfm2::load_from_dir(&dir, device).map_err(|e| e.to_string())?)
@@ -684,14 +679,34 @@ fn load_any(
                     AnyLm::Qwen2(qwen2::load_from_gguf(&path, device).map_err(|e| e.to_string())?)
                 }
                 Architecture::Qwen3 => {
-                    AnyLm::Qwen3(qwen3::load_from_gguf(&path, device).map_err(|e| e.to_string())?)
+                    let lm = qwen3::load_from_gguf(&path, device).map_err(|e| e.to_string())?;
+                    tune_qwen3_static(&lm, &tokenizer, &path, device);
+                    AnyLm::Qwen3(lm)
                 }
                 Architecture::Lfm2 => {
                     AnyLm::Lfm2(lfm2::load_from_gguf(&path, device).map_err(|e| e.to_string())?)
                 }
                 Architecture::Olmoe => load_olmoe_gguf(&dir, &path, spec, device, policy, backend)?,
                 Architecture::Qwen35 => {
-                    load_qwen35_gguf(&dir, &path, spec, device, policy, backend)?
+                    let lm = load_qwen35_gguf(&dir, &path, spec, device, policy, backend)?;
+                    // A partitioned pack's FFN clusters run through the shared
+                    // pool: let `auto` choose the router's keep-fraction by
+                    // sample quality and measured speed (exact unless both pass).
+                    if let AnyLm::Qwen35(m) = &lm
+                        && let Some(pool) = m.ffn_pool.clone()
+                        && pool.keep_fraction() >= 1.0
+                        && let Ok(enc) = tokenizer.encode(mummu::auto::LM_SAMPLE_TEXT, false)
+                        && let Err(e) = mummu::auto::tune_ffn_router(
+                            m,
+                            pool,
+                            format!("qwen35-{}", mummu::auto::file_id(&path)),
+                            enc.get_ids().to_vec(),
+                            device,
+                        )
+                    {
+                        eprintln!("[mummu-serve] FFN router auto-tune skipped: {e}");
+                    }
+                    lm
                 }
                 Architecture::MiniLm | Architecture::Qwen3Embed | Architecture::Qwen3Rerank => {
                     return Err(not_chat_servable(spec));
@@ -699,6 +714,17 @@ fn load_any(
             };
             Ok((lm, tokenizer))
         }
+    }
+}
+
+/// The static (captured) decode step is the onboarded graph's and is on
+/// only where auto measured it faster with identical tokens (cached per
+/// weights × machine, so only a first load pays the timing).
+fn tune_qwen3_static(lm: &qwen3::LoadedQwen3, tokenizer: &Tokenizer, weights: &Path, device: &Device) {
+    let Ok(enc) = tokenizer.encode(mummu::auto::LM_SAMPLE_TEXT, false) else { return };
+    match lm.tune_static(&mummu::auto::file_id(weights), enc.get_ids(), device) {
+        Ok(v) => eprintln!("[mummu-serve] static decode step: {}", if v.on { "on" } else { "off" }),
+        Err(e) => eprintln!("[mummu-serve] static decode tune skipped: {e}"),
     }
 }
 
@@ -718,16 +744,29 @@ fn load_olmoe_gguf(
             // tiered across every device present.
             clear_tiers();
             let pool = build_tiered_experts(&pack_dir, backend, cpu_only)?;
-            AnyLm::OlmoeQ(
-                olmoe::load_trunk_from_pack(&pack_dir, device)
-                    .map_err(|e| e.to_string())?
-                    .with_pool(pool),
-            )
+            let lm = olmoe::load_trunk_from_pack(&pack_dir, device)
+                .map_err(|e| e.to_string())?
+                .with_pool(pool);
+            // The pooled MoE's auto knobs (top-k, and for staging pools
+            // lookahead prefetch / miss split / hot placement).
+            if let Ok(tok) = mummu::tokenizer::tokenizer_from_gguf(
+                &GgufFile::open(path).map_err(|e| e.to_string())?,
+            ) && let Ok(enc) = tok.encode(mummu::auto::LM_SAMPLE_TEXT, false)
+                && let Err(e) = lm.auto_tune(
+                    &mummu::auto::file_id(path),
+                    enc.get_ids().to_vec(),
+                    device,
+                    mummu::auto::mem_available_bytes().map_or(0, |b| b / 4),
+                )
+            {
+                eprintln!("[mummu-serve] olmoe auto-tune skipped: {e}");
+            }
+            AnyLm::Olmoe(lm)
         } else {
             // Pack path: experts pre-quantized per member, all
             // on this backend at the planned level.
             let level = precision_for(policy);
-            AnyLm::OlmoeQ(
+            AnyLm::Olmoe(
                 olmoe::load_from_pack(&pack_dir, device, &|_| level).map_err(|e| e.to_string())?,
             )
         }
@@ -735,7 +774,7 @@ fn load_olmoe_gguf(
         AnyLm::Olmoe(olmoe::load_from_gguf(path, device).map_err(|e| e.to_string())?)
     } else {
         // P9 MoE: per-expert quantized experts, routed compute.
-        AnyLm::OlmoeQ(
+        AnyLm::Olmoe(
             olmoe::load_from_gguf_quantized(path, device, policy).map_err(|e| e.to_string())?,
         )
     };
@@ -2059,13 +2098,23 @@ fn build_partitioned_qwen35(
             .join(", ")
     );
     arm_placement_controller(&devices, main_idx);
+    // A chosen skip threshold is a lossy keep-fraction of the same pool:
+    // its measured kept share (or `1 - tau` when unmeasured).
     let tau = ffn_skip_tau(&part, &pack.manifest.source_file);
+    if tau > 0.0 {
+        let kept = part
+            .skip_table
+            .iter()
+            .find(|p| (p.tau - tau).abs() < 1e-9)
+            .map_or(1.0 - tau, |p| p.kept_fraction);
+        pool.set_keep_fraction(kept.clamp(0.0, 1.0));
+    }
     // A dense model's placement is static — every cluster runs each token in
     // exact mode, so there is nothing to re-tier at runtime (the calibrated
     // hotness already steered the plan). Leave no TierRuntime; the pool is
     // owned by the model.
     clear_tiers();
-    Ok(model.with_ffn_pool(pool).with_ffn_skip(tau))
+    Ok(model.with_ffn_pool(pool))
 }
 
 /// The FFN-cluster plan for a partitioned pack: `plan_tiers` over the
@@ -2308,7 +2357,10 @@ fn build_tiered_experts(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_ref()
         .filter(|r| r.pack_dir == pack_dir && r.hotness.len() == costs.len())
-        .map_or_else(Vec::new, |r| r.hotness.clone());
+        .map(|r| r.hotness.clone())
+        // A fresh process: start from the hotness persisted for this pack.
+        .or_else(|| mummu::nn::moe_adapt::saved_hotness(&hotness_id(pack_dir), costs.len()))
+        .unwrap_or_default();
     let planner_devices: Vec<mummu::tier::TierDevice> =
         devices.iter().map(|(_, d)| d.clone()).collect();
     let plan = mummu::tier::plan_tiers(&planner_devices, &costs, &hotness)?;
@@ -2418,25 +2470,26 @@ struct ExpertMoves {
     pending: usize,
 }
 
-/// Fold the routing hits into the hotness, re-plan, and take the first
-/// [`MAX_MOVES`] moves onto the runtime's plan. `None` when nothing moves.
+/// Fold the routing hits into the hotness (persisted per pack), re-plan,
+/// and take the first [`mummu::nn::moe_adapt::MAX_MOVES`] moves onto the
+/// runtime's plan — the library's re-tier loop, with its hysteresis.
+/// `None` when nothing is worth moving.
 fn plan_expert_moves(rt: &mut TierRuntime) -> Result<Option<ExpertMoves>, String> {
-    const MAX_MOVES: usize = 16;
-    const ALPHA: f64 = 0.3;
     let hits = rt.pool.take_hits();
-    mummu::tier::smooth_hotness(&mut rt.hotness, &hits, ALPHA);
-    let planner_devices: Vec<mummu::tier::TierDevice> =
-        rt.devices.iter().map(|(_, d)| d.clone()).collect();
-    let next = mummu::tier::plan_tiers(&planner_devices, &rt.costs, &rt.hotness)?;
-    let mut moves = rt.plan.diff(&next);
-    if moves.is_empty() {
+    let mut retier = mummu::nn::moe_adapt::Retier {
+        devices: rt.devices.iter().map(|(_, d)| d.clone()).collect(),
+        costs: std::mem::take(&mut rt.costs),
+        hotness: std::mem::take(&mut rt.hotness),
+        plan: rt.plan.clone(),
+        id: Some(hotness_id(&rt.pack_dir)),
+    };
+    let planned = retier.plan_moves(&hits);
+    rt.costs = retier.costs;
+    rt.hotness = retier.hotness;
+    rt.plan = retier.plan;
+    let Some(mummu::nn::moe_adapt::Moves { moves, pending }) = planned? else {
         return Ok(None);
-    }
-    let pending = moves.len().saturating_sub(MAX_MOVES);
-    moves.truncate(MAX_MOVES);
-    for &(i, t) in &moves {
-        rt.plan.tiers[i] = t;
-    }
+    };
     Ok(Some(ExpertMoves {
         pack_dir: rt.pack_dir.clone(),
         pool: rt.pool.clone(),
@@ -2445,6 +2498,13 @@ fn plan_expert_moves(rt: &mut TierRuntime) -> Result<Option<ExpertMoves>, String
         moves,
         pending,
     }))
+}
+
+/// The persistence id of a pack's routing hotness.
+fn hotness_id(pack_dir: &Path) -> String {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&pack_dir, &mut h);
+    format!("pack-{:016x}", std::hash::Hasher::finish(&h))
 }
 
 fn rebalance_inner() -> Result<(), String> {
@@ -2468,13 +2528,9 @@ fn rebalance_inner() -> Result<(), String> {
     };
     let pack = mummu::pack::Pack::open(&pack_dir)?;
     let started = Instant::now();
-    let n = moves.len();
-    for (flat, tier) in moves {
-        let (layer, index) = (flat / epl, flat % epl);
-        let next = load_expert_on(devices[tier.device].0, &pack, layer, index, tier)?;
-        let old = pool.swap(layer, index, next);
-        drop(old);
-    }
+    let n = mummu::nn::moe_adapt::apply_moves(&pool, epl, &moves, &mut |layer, index, tier| {
+        load_expert_on(devices[tier.device].0, &pack, layer, index, tier)
+    })?;
     eprintln!(
         "[mummu-serve] re-tiered {n} experts in {:.1}s ({pending} more pending)",
         started.elapsed().as_secs_f32()
@@ -4821,7 +4877,7 @@ fn after_generation(m: &Loaded, tokens: usize, elapsed_ms: u64) {
         eprint!("{}", mummu::flex::insitu::report());
         mummu::flex::insitu::reset();
     }
-    if matches!(&m.lm, AnyLm::OlmoeQ(q) if q.pool.is_some()) {
+    if matches!(&m.lm, AnyLm::Olmoe(q) if q.pool.is_some()) {
         rebalance_tiers();
     }
 }

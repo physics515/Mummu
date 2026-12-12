@@ -202,6 +202,39 @@ pub fn sample_id_filtered(
         "sample_id: temperature 0 is the argmax path"
     );
 
+    let (idx, probs) = nucleus(logits, opts, allowed)?;
+    let chosen = draw(&idx, &probs, rng);
+    assert!(
+        (chosen as usize) < logits.len(),
+        "sampled id out of the vocab"
+    );
+    Some(chosen)
+}
+
+/// Draw from a (possibly unnormalised) candidate distribution by
+/// cumulative walk; one `next_f32`.
+fn draw(idx: &[u32], probs: &[f32], rng: &mut Pcg32) -> u32 {
+    let mass: f32 = probs.iter().sum();
+    let mut u = rng.next_f32() * mass;
+    let mut chosen = idx[idx.len() - 1]; // fallback: rounding can leave u > 0 at the end
+    for (i, &p) in probs.iter().enumerate() {
+        if u < p {
+            chosen = idx[i];
+            break;
+        }
+        u -= p;
+    }
+    chosen
+}
+
+/// The exact distribution [`sample_id_filtered`] draws from: the nucleus
+/// candidates and their (unnormalised, nucleus-mass-summing) probabilities.
+/// `None` when `allowed` leaves no candidate.
+fn nucleus(
+    logits: &[f32],
+    opts: &SamplerOptions,
+    allowed: impl Fn(u32) -> bool,
+) -> Option<(Vec<u32>, Vec<f32>)> {
     // Top-k prefilter: O(vocab) partial select, then sort just the candidates.
     let k = opts.top_k.min(logits.len());
     let vocab = u32::try_from(logits.len()).expect("vocab size fits u32");
@@ -242,22 +275,9 @@ pub fn sample_id_filtered(
     }
     debug_assert!(cut >= 1, "nucleus must keep at least the top token");
 
-    // Draw within the (renormalized) nucleus by cumulative walk.
-    let nucleus_mass: f32 = probs[..cut].iter().sum();
-    let mut u = rng.next_f32() * nucleus_mass;
-    let mut chosen = idx[cut - 1]; // fallback: rounding can leave u > 0 at the end
-    for (i, &p) in probs[..cut].iter().enumerate() {
-        if u < p {
-            chosen = idx[i];
-            break;
-        }
-        u -= p;
-    }
-    assert!(
-        (chosen as usize) < logits.len(),
-        "sampled id out of the vocab"
-    );
-    Some(chosen)
+    probs.truncate(cut);
+    idx.truncate(cut);
+    Some((idx, probs))
 }
 
 /// The highest-logit id `allowed` accepts, or `None` when it accepts none.
@@ -625,6 +645,304 @@ pub async fn generate_loop(
     Ok(Generated { ids: out, finish })
 }
 
+thread_local! {
+    /// (drafted, kept) over this thread's speculative passes.
+    pub(crate) static SPEC_STATS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    /// Draft windows the MTP drafter proposed (the rest were n-gram).
+    pub(crate) static SPEC_MTP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Draft windows the MTP drafter proposed on this thread since the last
+/// call; resets.
+pub fn take_mtp_windows() -> usize {
+    SPEC_MTP.with(|c| c.replace(0))
+}
+
+/// (drafted, kept) tokens over this thread's speculative passes since the
+/// last call; resets. The acceptance a bench or probe reports.
+pub fn take_spec_stats() -> (usize, usize) {
+    SPEC_STATS.with(|c| c.replace((0, 0)))
+}
+
+/// What emitting one accepted token decided.
+enum Emit {
+    Go,
+    Stop(Finish),
+}
+
+/// Emit `id` (already checked against the vocabulary): EOS stops without
+/// emitting, then the callback, then the budget — [`generate_loop`]'s rules.
+fn emit(
+    id: u32,
+    out: &mut Vec<u32>,
+    history: &mut Vec<u32>,
+    on_token: &mut impl OnToken,
+    is_eos: &impl Fn(u32) -> bool,
+    max_tokens: usize,
+) -> Emit {
+    if is_eos(id) {
+        return Emit::Stop(Finish::Eos);
+    }
+    out.push(id);
+    history.push(id);
+    if on_token.token(id).is_break() || on_token.abandoned() {
+        return Emit::Stop(Finish::Cancelled);
+    }
+    if out.len() == max_tokens {
+        return Emit::Stop(Finish::Length);
+    }
+    Emit::Go
+}
+
+/// The persisted-tune key for speculating on `M`: model type, vocabulary,
+/// device and machine.
+fn spec_key<M: ?Sized>(vocab: usize, device: &burn::tensor::Device) -> String {
+    let ty = std::any::type_name::<M>().rsplit("::").next().unwrap_or("model");
+    format!(
+        "specdec-{ty}-{vocab}-{}-{}",
+        format!("{device:?}").replace(|c: char| !c.is_ascii_alphanumeric(), ""),
+        crate::persist::cpu_fingerprint()
+    )
+}
+
+/// **The** decode driver for an unconstrained [`crate::models::CausalLm`]
+/// generation: chunked prefill, then speculative decoding wherever it pays.
+///
+/// Each step a [`crate::spec::Drafter`] (prompt lookup) proposes up to `T`
+/// tokens and the model verifies them in one
+/// [`crate::models::CausalLm::forward_rows`] pass. Greedy keeps the
+/// longest prefix that matches the per-row argmax plus the argmax after it,
+/// so the output is token-for-token the plain greedy output. Sampling keeps
+/// draft `d` with probability `p(d)` under the sampler's exact (temperature,
+/// top-k, top-p) distribution and on rejection samples `p` without `d`
+/// renormalised — the standard speculative rule for a deterministic
+/// drafter, which leaves the output distribution unchanged.
+///
+/// Rejected positions are rewound with [`crate::spec::SpecCache`]: a KV
+/// cache is truncated; a recurrent state is restored from a snapshot and the
+/// kept tokens are re-fed with the next pass (in the same forward as the
+/// next window, so it costs rows, not passes).
+///
+/// `T` comes from [`crate::spec::Window`] in [`crate::spec::Mode::Auto`]:
+/// measured acceptance against measured per-pass cost, persisted per model
+/// × machine, 0 (plain decoding) when it does not pay. `MUMMU_AUTO=off`
+/// turns it off, like every other automatic optimisation.
+///
+/// # Errors
+///
+/// As [`generate_loop`]: a failed readback or an out-of-vocabulary id.
+///
+/// # Panics
+///
+/// As [`generate_loop`]: invalid `opts`, an empty prompt, `max_tokens` 0.
+#[allow(clippy::too_many_lines)]
+pub async fn speculative_loop<M: crate::models::CausalLm + ?Sized>(
+    model: &M,
+    prompt_ids: &[u32],
+    max_tokens: usize,
+    opts: &SamplerOptions,
+    device: &burn::tensor::Device,
+    mut on_token: impl OnToken,
+    mode: crate::spec::Mode,
+) -> Result<Generated, String> {
+    use crate::spec::{Drafter, Mode, PromptLookup, SpecCache, Window};
+
+    // Hand the trunk's hidden rows of the forward just run to the MTP
+    // drafter (positions `start..start + rows`).
+    fn feed<M: crate::models::CausalLm + ?Sized>(model: &M, cache: &M::Cache, mtp: &mut Option<Box<dyn Drafter + Send + '_>>, start: usize, rows: usize) {
+        if let Some(m) = mtp.as_mut()
+            && let Some(h) = model.last_hidden(cache)
+        {
+            let n = h.dims()[0].min(rows);
+            if n > 0 {
+                m.observe(start, h.narrow(0, 0, n));
+            }
+        }
+    }
+
+    opts.validate();
+    assert!(!prompt_ids.is_empty(), "speculative_loop: empty prompt");
+    assert!(max_tokens >= 1, "speculative_loop: max_tokens must be >= 1");
+    let mode = if std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0") {
+        Mode::Off
+    } else {
+        mode
+    };
+    let is_eos = |id: u32| model.is_eos(id);
+    let mut cache = model.new_cache();
+    let mut picker = Picker::new(opts);
+    let mut mtp = if mode == Mode::Off { None } else { model.mtp_drafter() };
+
+    // Chunked prefill, exactly as `generate_loop`.
+    let logits = {
+        let _s = crate::prof::scope("prefill");
+        let chunk = prefill_chunk_len();
+        let mut done = 0usize;
+        let mut last = None;
+        while done < prompt_ids.len() {
+            if on_token.abandoned() {
+                return Ok(Generated {
+                    ids: Vec::new(),
+                    finish: Finish::Cancelled,
+                });
+            }
+            let end = done.saturating_add(chunk).min(prompt_ids.len());
+            let ids = &prompt_ids[done..end];
+            if end == prompt_ids.len() {
+                last = Some(model.forward(ids, done, &mut cache, device));
+            } else {
+                model.forward_advance(ids, done, &mut cache, device);
+            }
+            feed(model, &cache, &mut mtp, done, end - done);
+            done = end;
+        }
+        last.expect("non-empty prompt")
+    };
+    let vocab = logits.dims()[1];
+    let vocab32 = u32::try_from(vocab).expect("vocab size fits u32");
+    let check = |id: u32, at: usize| {
+        if id >= vocab32 {
+            Err(format!(
+                "decode step {at}: id {id} is outside the {vocab}-token vocab — NaN logits / numeric collapse on this backend?"
+            ))
+        } else {
+            Ok(id)
+        }
+    };
+    // Cache holds positions [0, past); `pending` are emitted tokens not yet in it.
+    let mut past = prompt_ids.len();
+    let mut next = check(picker.pick(logits, None, None, past, &is_eos).await?, past)?;
+    let mut window = Window::new(
+        mode,
+        (mode == Mode::Auto).then(|| spec_key::<M>(vocab, device)),
+    );
+    // The MTP drafter's own window: auto picks the drafter whose measured
+    // acceptance and cost promise more, probing the other now and then.
+    let mut mtp_window = Window::new(
+        mode,
+        (mode == Mode::Auto).then(|| format!("{}-mtp", spec_key::<M>(vocab, device))),
+    );
+    let mut steps = 0usize;
+    let mut drafter = PromptLookup::default();
+    let mut out: Vec<u32> = Vec::with_capacity(max_tokens);
+    let mut history: Vec<u32> = prompt_ids.to_vec();
+    let mut pending: Vec<u32> = Vec::new();
+    let mut rows_ok = true;
+
+    let finish = 'decode: loop {
+        if let Emit::Stop(f) = emit(next, &mut out, &mut history, &mut on_token, &is_eos, max_tokens) {
+            break f;
+        }
+        pending.push(next);
+        tokio::task::yield_now().await;
+        crate::workingset::note_context(past + pending.len());
+
+        let left = max_tokens - out.len();
+        steps += 1;
+        let use_mtp = mtp.is_some()
+            && match mode {
+                Mode::Auto => match (mtp_window.score(), window.score()) {
+                    (None, _) => true,
+                    (Some(_), None) => false,
+                    (Some(a), Some(b)) => (a >= b) != steps.is_multiple_of(32),
+                },
+                _ => true,
+            };
+        let started = std::time::Instant::now();
+        let t = if !rows_ok {
+            0
+        } else if use_mtp {
+            mtp_window.next(left)
+        } else {
+            window.next(left)
+        };
+        let draft = match (&mut mtp, t > 0, use_mtp) {
+            (_, false, _) => Vec::new(),
+            (Some(m), true, true) => m.propose(&history, t),
+            _ => drafter.propose(&history, t),
+        };
+        if use_mtp && t > 0 {
+            SPEC_MTP.with(|c| c.set(c.get() + 1));
+        }
+
+        if draft.is_empty() {
+            // Plain step over whatever is pending (one token, or the kept
+            // prefix a restored snapshot still has to see).
+            let logits = {
+                let _s = crate::prof::scope("step");
+                model.forward(&pending, past, &mut cache, device)
+            };
+            feed(model, &cache, &mut mtp, past, pending.len());
+            past += pending.len();
+            let rows = pending.len();
+            pending.clear();
+            next = check(picker.pick(logits, None, None, past, &is_eos).await?, past)?;
+            let secs = started.elapsed().as_secs_f64();
+            window.observe_plain(rows, secs);
+            mtp_window.observe_plain(rows, secs);
+            continue;
+        }
+
+        // Verify: pending ++ draft in one pass (the clock started before
+        // drafting: a drafter's own cost counts against it).
+        let truncatable = cache.can_truncate();
+        let snapshot = (!truncatable).then(|| cache.snapshot());
+        let p = pending.len();
+        let mut ids = pending.clone();
+        ids.extend_from_slice(&draft);
+        let rows = {
+            let _s = crate::prof::scope("verify");
+            model.forward_rows(&ids, past, &mut cache, device)
+        };
+        if rows.dims()[0] != ids.len() {
+            // This model's head does not go through `logit_rows`: rewind
+            // and decode plainly from here on.
+            rows_ok = false;
+            match snapshot {
+                Some(s) => cache = s,
+                None => cache.truncate_to(past),
+            }
+            let logits = model.forward(&pending, past, &mut cache, device);
+            feed(model, &cache, &mut mtp, past, pending.len());
+            past += pending.len();
+            pending.clear();
+            next = check(picker.pick(logits, None, None, past, &is_eos).await?, past)?;
+            continue;
+        }
+        let (kept, follow) = picker.verify(rows, p, &draft).await?;
+        SPEC_STATS.with(|c| {
+            let (d, k) = c.get();
+            c.set((d + draft.len(), k + kept));
+        });
+        // Only rows whose inputs were committed are valid trunk states.
+        feed(model, &cache, &mut mtp, past, p + kept);
+        let w = if use_mtp { &mut mtp_window } else { &mut window };
+        w.observe_verify(ids.len(), draft.len(), kept, started.elapsed().as_secs_f64());
+        let follow = check(follow, past + p + kept)?;
+        for &d in &draft[..kept] {
+            if let Emit::Stop(f) = emit(d, &mut out, &mut history, &mut on_token, &is_eos, max_tokens) {
+                break 'decode f;
+            }
+        }
+        if kept == draft.len() {
+            past += ids.len();
+            pending.clear();
+        } else if let Some(s) = snapshot {
+            cache = s;
+            pending.extend_from_slice(&draft[..kept]);
+        } else {
+            past += p + kept;
+            cache.truncate_to(past);
+            pending.clear();
+        }
+        next = follow;
+    };
+    window.save();
+    mtp_window.save();
+    debug_assert!(out.len() <= max_tokens);
+    Ok(Generated { ids: out, finish })
+}
+
 /// One sequence's token choice: its sampler options and RNG, applied to a
 /// row of logits — [`generate_loop`]'s pick, and every batched sequence's.
 ///
@@ -736,6 +1054,68 @@ impl Picker {
     }
 }
 
+impl Picker {
+    /// Check `draft` against `rows` (`[p + draft.len(), vocab]` logits of a
+    /// verify pass whose first `p` positions were already-accepted tokens):
+    /// how many drafts are kept, and the token that follows them (the
+    /// correction at the first rejection, else the bonus after the last).
+    ///
+    /// Greedy: a draft is kept while it is the row's argmax (one on-device
+    /// argmax over every row, one small readback). Sampled: kept with
+    /// probability `p(draft)` under the exact sampler distribution; a
+    /// rejection samples that distribution with the draft removed.
+    ///
+    /// # Errors
+    ///
+    /// A failed readback.
+    ///
+    /// # Panics
+    ///
+    /// When `rows` has fewer than `p + draft.len()` rows or `p` is 0.
+    pub async fn verify(
+        &mut self,
+        rows: Tensor<2>,
+        p: usize,
+        draft: &[u32],
+    ) -> Result<(usize, u32), String> {
+        let [n, vocab] = rows.dims();
+        assert!(p >= 1 && n == p + draft.len(), "verify: {n} rows for {p} + {} tokens", draft.len());
+        // Row p - 1 + i predicts draft[i]; row p - 1 + T follows the window.
+        let rows = rows.narrow(0, p - 1, draft.len() + 1);
+        if self.greedy() {
+            let ids = rows
+                .argmax(1)
+                .into_data_async()
+                .await
+                .map_err(|e| format!("argmax readback: {e:?}"))?
+                .convert::<i64>()
+                .try_to_vec::<i64>()
+                .map_err(|e| format!("argmax readback: {e:?}"))?;
+            let ids: Vec<u32> = ids.into_iter().map(|i| u32::try_from(i).unwrap_or(u32::MAX)).collect();
+            let kept = draft.iter().zip(&ids).take_while(|(d, a)| d == a).count();
+            return Ok((kept, ids[kept]));
+        }
+        let v = read_logits(rows).await?;
+        for (i, &d) in draft.iter().enumerate() {
+            let row = &v[i * vocab..(i + 1) * vocab];
+            let (idx, probs) = nucleus(row, &self.opts, |_| true).expect("unfiltered nucleus is never empty");
+            let mass: f32 = probs.iter().sum();
+            let pd = idx.iter().position(|&c| c == d).map_or(0.0, |j| probs[j] / mass);
+            if self.rng.next_f32() < pd {
+                continue;
+            }
+            // Rejected: sample p with the draft's mass removed.
+            let (rest_idx, rest_p): (Vec<u32>, Vec<f32>) =
+                idx.iter().zip(&probs).filter(|(c, _)| **c != d).map(|(c, q)| (*c, *q)).unzip();
+            let follow = if rest_idx.is_empty() { d } else { draw(&rest_idx, &rest_p, &mut self.rng) };
+            return Ok((i, follow));
+        }
+        let t = draft.len();
+        let follow = sample_id(&v[t * vocab..(t + 1) * vocab], &self.opts, &mut self.rng);
+        Ok((t, follow))
+    }
+}
+
 /// Pull a `[1, vocab]` logit row back to the host as f32.
 async fn read_logits(logits: Tensor<2>) -> Result<Vec<f32>, String> {
     logits
@@ -757,6 +1137,88 @@ fn no_legal_token(step: usize) -> String {
          the grammar has no legal continuation here, which is a constraint bug, not a \
          model failure"
     )
+}
+
+/// Shared check for every model's test module: speculative greedy output
+/// is the plain greedy output.
+#[cfg(test)]
+pub(crate) mod spec_check {
+    use super::*;
+    use crate::models::CausalLm;
+
+    /// Plain greedy via the one-token [`generate_loop`], then the
+    /// speculative driver at every fixed window 1..=6, on a prompt with
+    /// repeats (so prompt lookup drafts). Returns (drafted, kept) so the
+    /// caller can see both rollback and acceptance ran.
+    pub(crate) fn greedy_identical<M: CausalLm>(m: &M, max_tokens: usize) -> (usize, usize) {
+        let device = crate::backend::cpu_device();
+        let prompt: Vec<u32> = vec![3, 4, 5, 6, 7, 3, 4, 5, 6, 7, 3, 4];
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let plain = rt
+            .block_on(async {
+                let mut cache = m.new_cache();
+                generate_loop(
+                    |ids, past, _| Some(m.forward(ids, past, &mut cache, &device)),
+                    &prompt,
+                    max_tokens,
+                    &SamplerOptions::greedy(),
+                    |id| m.is_eos(id),
+                    |_| ControlFlow::Continue(()),
+                    None,
+                )
+                .await
+            })
+            .unwrap();
+        SPEC_STATS.with(|c| c.set((0, 0)));
+        for t in 1..=6 {
+            let spec = rt
+                .block_on(speculative_loop(
+                    m,
+                    &prompt,
+                    max_tokens,
+                    &SamplerOptions::greedy(),
+                    &device,
+                    |_| ControlFlow::Continue(()),
+                    crate::spec::Mode::Fixed(t),
+                ))
+                .unwrap();
+            assert_eq!(spec, plain, "window {t}: speculative greedy must equal plain greedy");
+        }
+        SPEC_STATS.with(std::cell::Cell::get)
+    }
+
+    /// Rollback: forward a prefix, verify a junk window, rewind (truncate or
+    /// snapshot, as the driver does), then step on; the logits must equal a
+    /// cache that never saw the junk.
+    pub(crate) fn rollback_exact<M: CausalLm>(m: &M) {
+        use crate::spec::SpecCache;
+        let device = crate::backend::cpu_device();
+        let prefix = [3u32, 9, 4, 1, 7];
+        let read = |t: Tensor<2>| t.into_data().convert::<f32>().try_to_vec::<f32>().unwrap();
+        let mut clean = m.new_cache();
+        let _ = m.forward(&prefix, 0, &mut clean, &device);
+        let want = read(m.forward(&[11, 12], prefix.len(), &mut clean, &device));
+
+        let mut cache = m.new_cache();
+        let _ = m.forward(&prefix, 0, &mut cache, &device);
+        let snap = (!cache.can_truncate()).then(|| cache.snapshot());
+        let rows = m.forward_rows(&[11, 5, 6, 8], prefix.len(), &mut cache, &device);
+        assert_eq!(rows.dims()[0], 4, "forward_rows gives every row");
+        // Keep 11 only.
+        let got = match snap {
+            Some(s) => {
+                cache = s;
+                read(m.forward(&[11, 12], prefix.len(), &mut cache, &device))
+            }
+            None => {
+                cache.truncate_to(prefix.len() + 1);
+                read(m.forward(&[12], prefix.len() + 1, &mut cache, &device))
+            }
+        };
+        for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+            assert!((a - b).abs() < 1e-4, "logit {i}: rewound {a} vs clean {b}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1135,5 +1597,62 @@ mod tests {
     fn top_k_ids_orders_descending() {
         let v = [0.1f32, 5.0, -2.0, 3.0];
         assert_eq!(top_k_ids(&v, 3), vec![1, 3, 0]);
+    }
+
+    #[test]
+    fn speculative_greedy_equals_plain_greedy_on_a_toy_qwen3() {
+        let device = crate::backend::cpu_device();
+        let m = crate::models::qwen3::toy_for_tests(&device);
+        let (drafted, kept) = spec_check::greedy_identical(&m, 40);
+        assert!(drafted > 0, "prompt lookup must have drafted");
+        eprintln!("qwen3 toy: drafted {drafted}, kept {kept}");
+    }
+
+    #[tokio::test]
+    async fn speculative_sampling_keeps_the_sampler_distribution() {
+        // Row 0 predicts the draft's slot; row 1 the bonus. Draft = id 1.
+        let device = crate::backend::cpu_device();
+        let row0 = [0.0f32, 1.0, 0.5, -1.0];
+        let opts = SamplerOptions {
+            temperature: 1.0,
+            top_p: 1.0,
+            ..SamplerOptions::default()
+        };
+        let (idx, probs) = nucleus(&row0, &opts, |_| true).unwrap();
+        let mass: f32 = probs.iter().sum();
+        let want = |id: u32| probs[idx.iter().position(|&c| c == id).unwrap()] / mass;
+        let n = 20_000u32;
+        let mut hits = [0u32; 4];
+        for seed in 0..u64::from(n) {
+            let mut picker = Picker::new(&SamplerOptions { seed, ..opts.clone() });
+            let rows = Tensor::<1>::from_floats(
+                [row0.as_slice(), &[0.0, 0.0, 9.0, 0.0]].concat().as_slice(),
+                &device,
+            )
+            .reshape([2, 4]);
+            let (kept, follow) = picker.verify(rows, 1, &[1]).await.unwrap();
+            let first = if kept == 1 { 1 } else { follow };
+            hits[first as usize] += 1;
+        }
+        for id in 0..4u32 {
+            let got = f64::from(hits[id as usize]) / f64::from(n);
+            let p = f64::from(want(id));
+            assert!((got - p).abs() < 0.015, "id {id}: sampled {got:.4}, distribution {p:.4}");
+        }
+    }
+
+    #[tokio::test]
+    async fn greedy_verify_keeps_the_matching_prefix_and_returns_the_correction() {
+        let device = crate::backend::cpu_device();
+        // p = 2 pending rows (row 0 ignored); argmax of rows 1..: 5, 6, 2, 7.
+        let mut v = vec![0.0f32; 5 * 8];
+        for (r, a) in [(0, 1), (1, 5), (2, 6), (3, 2), (4, 7)] {
+            v[r * 8 + a] = 9.0;
+        }
+        let rows = || Tensor::<1>::from_floats(v.as_slice(), &device).reshape([5, 8]);
+        let mut picker = Picker::new(&SamplerOptions::greedy());
+        assert_eq!(picker.verify(rows(), 2, &[5, 6, 3]).await.unwrap(), (2, 2));
+        assert_eq!(picker.verify(rows(), 2, &[5, 6, 2]).await.unwrap(), (3, 7));
+        assert_eq!(picker.verify(rows(), 2, &[4, 6, 2]).await.unwrap(), (0, 5));
     }
 }

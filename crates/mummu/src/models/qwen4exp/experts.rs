@@ -1150,6 +1150,138 @@ impl RoutedExperts {
     }
 }
 
+/// One routed expert of a [`RoutedExperts`] store as the shared MoE path's
+/// [`crate::nn::ExpertExec`]: the cold tier, computed straight from the
+/// quantized (possibly file-backed) banks.
+pub struct BankExpert {
+    pub store: Arc<RoutedExperts>,
+    pub layer: usize,
+    pub expert: usize,
+}
+
+impl crate::nn::ExpertExec for BankExpert {
+    fn tier(&self) -> crate::tier::Tier {
+        crate::tier::Tier { device: 0, precision: crate::tier::Precision::Q4 }
+    }
+    fn resident_bytes(&self) -> u64 {
+        0
+    }
+    fn run(&self, x: &[f32], rows: usize, _hidden: usize) -> Vec<f32> {
+        self.store
+            .expert_ffn(self.layer, self.expert, x, rows)
+            .unwrap_or_else(|e| panic!("qwen4exp layer {} expert {}: {e}", self.layer, self.expert))
+    }
+    /// A file-backed bank can be read ahead: "staging" warms the page cache
+    /// for this expert's bytes on a background thread (lookahead prefetch),
+    /// so the routed read that follows hits memory instead of the disk.
+    fn stageable(&self) -> bool {
+        self.store.layers.get(self.layer).is_some_and(|b| b.gate.location().is_some())
+    }
+    fn stage(&self, _device: &burn::tensor::Device) {
+        if !self.stageable() {
+            return;
+        }
+        let (store, layer, expert) = (Arc::clone(&self.store), self.layer, self.expert);
+        std::thread::spawn(move || {
+            let b = &store.layers[layer];
+            for bank in [&b.gate, &b.up, &b.down] {
+                let _ = bank.expert_bytes(expert);
+            }
+        });
+    }
+}
+
+/// The hot tier: one expert dequantized to f32 once and kept (no churn —
+/// placement picks the set). Bit-identical to [`BankExpert`] (same kernel
+/// over the same row values).
+pub struct HotExpert {
+    weights: DenseExpert,
+}
+
+impl HotExpert {
+    /// Dequantize `(layer, expert)` of `store`.
+    ///
+    /// # Errors
+    /// Out of range or an I/O failure.
+    pub fn load(store: &RoutedExperts, layer: usize, expert: usize) -> Result<Self, String> {
+        store.check_expert(layer, expert)?;
+        let banks = &store.layers[layer];
+        Ok(Self {
+            weights: DenseExpert {
+                hidden: store.hidden,
+                ffn: store.ffn,
+                gate: banks.gate.dequantize_expert(expert)?,
+                up: banks.up.dequantize_expert(expert)?,
+                down: banks.down.dequantize_expert(expert)?,
+            },
+        })
+    }
+}
+
+impl crate::nn::ExpertExec for HotExpert {
+    fn tier(&self) -> crate::tier::Tier {
+        crate::tier::Tier { device: 0, precision: crate::tier::Precision::F32 }
+    }
+    fn resident_bytes(&self) -> u64 {
+        let d = &self.weights;
+        ((d.gate.len() + d.up.len() + d.down.len()) * std::mem::size_of::<f32>()) as u64
+    }
+    fn run(&self, x: &[f32], rows: usize, _hidden: usize) -> Vec<f32> {
+        if rows == 0 {
+            return Vec::new();
+        }
+        ExpertWeights::Dense(&self.weights)
+            .ffn(x, rows)
+            .unwrap_or_else(|e| panic!("qwen4exp hot expert: {e}"))
+    }
+}
+
+/// The shared [`crate::nn::ExpertPool`] over every expert of `store`, all
+/// in the cold tier, with each layer's shared expert (`shared[layer]`) as
+/// the row's last unit ([`crate::onboard::moe::with_shared`]).
+#[must_use]
+pub fn expert_pool(store: &Arc<RoutedExperts>, shared: &[crate::nn::SwiGluMlp]) -> crate::nn::ExpertPool {
+    crate::onboard::moe::with_shared(
+        (0..store.n_layers())
+            .map(|layer| {
+                (0..store.n_experts())
+                    .map(|expert| {
+                        Arc::new(BankExpert { store: Arc::clone(store), layer, expert })
+                            as Arc<dyn crate::nn::ExpertExec>
+                    })
+                    .collect()
+            })
+            .collect(),
+        shared,
+    )
+}
+
+/// [`route`] then [`members`]: the graph's routing function.
+///
+/// # Errors
+/// As [`route`] / [`members`].
+pub fn route_members(logits: &[f32], n: usize, n_experts: usize, k: usize) -> Result<Vec<Vec<(usize, f32)>>, String> {
+    route(logits, n, n_experts, k).and_then(|r| members(&r, n_experts))
+}
+
+/// `routing` as the pool's per-expert `(row, weight)` lists.
+///
+/// # Errors
+/// A routed id out of range.
+pub fn members(routing: &Routing, n_experts: usize) -> Result<Vec<Vec<(usize, f32)>>, String> {
+    let mut m: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_experts];
+    for t in 0..routing.n {
+        for s in 0..routing.k {
+            let e = routing.ids[t * routing.k + s] as usize;
+            if e >= n_experts {
+                return Err(format!("routed expert {e} out of range ({n_experts})"));
+            }
+            m[e].push((t, routing.weights[t * routing.k + s]));
+        }
+    }
+    Ok(m)
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Instant;

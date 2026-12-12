@@ -258,13 +258,13 @@ async fn qwen35_partitioned_ffn_is_exact_when_every_cluster_runs() {
     );
     assert_answers_four(&m, &prompt, &tok, &device).await;
 
-    // 4. Skipping at a small tau: report the trade honestly (no hard bound —
-    // the calibrate tool stores the measured table the planner reads).
-    let m = m.with_ffn_skip(0.02);
+    // 4. A lossy keep-fraction of the same pool (what a skip tau became):
+    // report the trade honestly (no hard bound).
+    m.ffn_pool.as_ref().expect("pooled").set_keep_fraction(0.98);
     let skipped = logits_of(&m);
     let d = max_abs(&reference, &skipped);
     eprintln!(
-        "[partition-gate] skip tau=0.02: Δ = {d:.3e}, top {} (ref {ref_top})",
+        "[partition-gate] keep 0.98: Δ = {d:.3e}, top {} (ref {ref_top})",
         argmax(&skipped)
     );
 }
