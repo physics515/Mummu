@@ -609,7 +609,7 @@ impl CausalLm for LoadedLfm2 {
             |n| match n {
                 crate::onboard::NodeState::Kv(kv) => HybridKv::Attn(Box::new(kv)),
                 crate::onboard::NodeState::Conv(st) => HybridKv::Conv(Box::new(st)),
-                crate::onboard::NodeState::Delta(_) | crate::onboard::NodeState::Ple(_) | crate::onboard::NodeState::Memory(_) => unreachable!("LFM2 has no delta layers"),
+                crate::onboard::NodeState::Delta(_) | crate::onboard::NodeState::Ple(_) | crate::onboard::NodeState::Memory(_) | crate::onboard::NodeState::Index(_) => unreachable!("LFM2 has no delta layers"),
             },
         )
     }
@@ -628,7 +628,7 @@ impl CausalLm for LoadedLfm2 {
             |n| match n {
                 crate::onboard::NodeState::Kv(kv) => HybridKv::Attn(Box::new(kv)),
                 crate::onboard::NodeState::Conv(st) => HybridKv::Conv(Box::new(st)),
-                crate::onboard::NodeState::Delta(_) | crate::onboard::NodeState::Ple(_) | crate::onboard::NodeState::Memory(_) => unreachable!("LFM2 has no delta layers"),
+                crate::onboard::NodeState::Delta(_) | crate::onboard::NodeState::Ple(_) | crate::onboard::NodeState::Memory(_) | crate::onboard::NodeState::Index(_) => unreachable!("LFM2 has no delta layers"),
             },
         );
     }

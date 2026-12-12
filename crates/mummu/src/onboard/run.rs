@@ -17,6 +17,8 @@ pub enum NodeState {
     Ple(PleState),
     /// Cross-attention memory k/v `[b, nkv, s, hd]`.
     Memory(Option<(Tensor<4>, Tensor<4>)>),
+    /// A QSA indexer's keys.
+    Index(crate::nn::qsa::QsaState),
 }
 
 /// A PLE node's state: the conv history (made on first use) and the last
@@ -35,6 +37,7 @@ impl NodeState {
             StateKind::Conv => Self::Conv(None),
             StateKind::Ple => Self::Ple(PleState::default()),
             StateKind::Memory => Self::Memory(None),
+            StateKind::Index => Self::Index(crate::nn::qsa::QsaState::default()),
         }
     }
 }
@@ -42,20 +45,27 @@ impl NodeState {
 /// Per-generation state of a [`Graph`], one entry per state index.
 pub struct GraphCache {
     pub states: Vec<NodeState>,
+    /// The last forward's [`Block::Tap`] value, `[1, t, d]` (all of its
+    /// rows), when the graph has a tap.
+    pub tap: Option<Tensor<3>>,
 }
 
 impl SpecCache for GraphCache {
     fn can_truncate(&self) -> bool {
-        self.states.iter().all(|s| matches!(s, NodeState::Kv(_) | NodeState::Memory(_)))
+        self.states.iter().all(|s| matches!(s, NodeState::Kv(_) | NodeState::Memory(_) | NodeState::Index(_)))
     }
 
     fn truncate_to(&mut self, len: usize) {
         for s in &mut self.states {
-            if let NodeState::Kv(kv) = s
-                && let Some((k, v)) = kv.take()
-            {
-                let have = k.dims()[2];
-                *kv = Some(if have > len { (k.narrow(2, 0, len), v.narrow(2, 0, len)) } else { (k, v) });
+            match s {
+                NodeState::Kv(kv) => {
+                    if let Some((k, v)) = kv.take() {
+                        let have = k.dims()[2];
+                        *kv = Some(if have > len { (k.narrow(2, 0, len), v.narrow(2, 0, len)) } else { (k, v) });
+                    }
+                }
+                NodeState::Index(ix) => ix.truncate_tokens(len),
+                _ => {}
             }
         }
     }
@@ -70,6 +80,7 @@ impl SpecCache for GraphCache {
                     NodeState::Conv(c) => NodeState::Conv(c.clone()),
                     NodeState::Ple(p) => NodeState::Ple(p.clone()),
                     NodeState::Memory(m) => NodeState::Memory(m.clone()),
+                    NodeState::Index(ix) => NodeState::Index(ix.clone()),
                     NodeState::Delta(d) => NodeState::Delta(DeltaState {
                         conv: d.conv.clone(),
                         state: d.state.clone(),
@@ -79,6 +90,7 @@ impl SpecCache for GraphCache {
                     }),
                 })
                 .collect(),
+            tap: self.tap.clone(),
         }
     }
 }
@@ -88,6 +100,9 @@ impl SpecCache for GraphCache {
 pub(super) struct Positions {
     tables: Vec<((usize, u32), (Tensor<4>, Tensor<4>))>,
     mask: Option<Tensor<4>>,
+    /// A QSA indexer's kept-cell mask for the NEXT attention node (taken
+    /// by it, replacing `mask`).
+    sparse: Option<Tensor<4>>,
 }
 
 impl Positions {
@@ -133,7 +148,7 @@ impl Graph {
     /// A fresh cache for one generation.
     #[must_use]
     pub fn fresh_cache(&self) -> GraphCache {
-        GraphCache { states: self.state.iter().map(|k| NodeState::fresh(*k)).collect() }
+        GraphCache { states: self.state.iter().map(|k| NodeState::fresh(*k)).collect(), tap: None }
     }
 
     fn embed_weight(&self) -> Tensor<2> {
@@ -177,6 +192,7 @@ impl Graph {
                 tables: Vec::new(),
                 // A single-token step attends to every cached key: no mask.
                 mask: (t > 1).then(|| causal_mask(t, past, device)),
+                sparse: None,
             },
             embeds,
         };
@@ -295,14 +311,14 @@ impl Graph {
                 }
                 Block::Attn { attn, kind, shape, rope, state, had, .. } => match (kind, &mut *cx) {
                     (AttnKind::Causal, Exec::Dynamic { cache, pos, .. }) if rope.is_none() => {
-                        let mask = pos.mask.clone().map(|m| if nd == device { m } else { m.to_device(nd) });
+                        let mask = pos.sparse.take().or_else(|| pos.mask.clone()).map(|m| if nd == device { m } else { m.to_device(nd) });
                         let NodeState::Kv(kv) = &mut cache.states[*state] else { unreachable!("checked by finalize") };
                         attn.forward_unrotated(arg(0), *shape, mask.as_ref(), kv, None)
                     }
                     (AttnKind::Causal, Exec::Dynamic { ids, past, cache, pos, .. }) => {
                         let r = rope.expect("causal attention carries its RoPE");
                         let (cos, sin) = pos.get(r.dim, r.theta, ids.len(), *past, device).clone();
-                        let mask = pos.mask.clone();
+                        let mask = pos.sparse.take().or_else(|| pos.mask.clone());
                         let (cos, sin, mask) = if nd == device {
                             (cos, sin, mask)
                         } else {
@@ -508,19 +524,35 @@ impl Graph {
                     }
                     Exec::Static { .. } => unreachable!("static_ok refuses PLE state"),
                 },
-                Block::Indexer { limit } => {
-                    if let (Some(limit), Exec::Dynamic { ids, past, .. }) = (limit, &*cx) {
-                        assert!(
-                            *past + ids.len() <= *limit,
-                            "indexer: {past}+{} tokens exceed {limit}, the longest context where \
-                             dense attention equals the model's sparse (QSA) attention; the QSA indexer's \
-                             scorer is not implemented, so this would compute a different model",
-                            ids.len()
-                        );
+                Block::Indexer { indexer, state } => {
+                    let x = arg(0);
+                    match cx {
+                        Exec::Dynamic { past, cache, pos, .. } => {
+                            let NodeState::Index(st) = &mut cache.states[*state] else { unreachable!("checked by finalize") };
+                            pos.sparse = indexer.select(&x, *past, st);
+                        }
+                        Exec::Static { .. } => unreachable!("static_ok refuses indexer state"),
                     }
-                    arg(0)
+                    x
                 }
                 Block::Routed(r) => routed(r, arg(0)),
+                Block::MtpInput(m) => {
+                    let x = arg(0);
+                    let [b, t, _] = x.dims();
+                    let (e, s) = (m.hidden, m.streams);
+                    let emb = m.enorm.forward(x.clone().narrow(2, 0, e));
+                    let h = m.hnorm.forward(x.narrow(2, e, s * e)).reshape([b, t, s, e]);
+                    let emb = emb.reshape([b, t, 1, e]).repeat_dim(2, s);
+                    let cat = Tensor::cat(vec![emb, h], 3).reshape([b, t * s, 2 * e]);
+                    crate::nn::linear(&m.eh_proj, cat).reshape([b, t, s * e])
+                }
+                Block::Tap => {
+                    let x = arg(0);
+                    if let Exec::Dynamic { cache, .. } = cx {
+                        cache.tap = Some(x.clone());
+                    }
+                    x
+                }
                 Block::Add => arg(0).add(arg(1)),
                 Block::Mul => arg(0).mul(arg(1)),
                 Block::Head(head) => {
@@ -756,7 +788,7 @@ pub fn advance_kv(g: &Graph, ids: &[u32], past: usize, cache: &mut Vec<LayerKv>,
 fn kv_run(g: &Graph, ids: &[u32], past: usize, cache: &mut Vec<LayerKv>, device: &Device, logits: bool) -> Option<Tensor<2>> {
     assert!(g.state.iter().all(|k| *k == StateKind::Kv), "forward_kv: graph has non-KV state");
     assert_eq!(cache.len(), g.state.len(), "forward_kv: cache has {} layers, graph {}", cache.len(), g.state.len());
-    let mut gc = GraphCache { states: cache.drain(..).map(NodeState::Kv).collect() };
+    let mut gc = GraphCache { states: cache.drain(..).map(NodeState::Kv).collect(), tap: None };
     let out = if logits {
         Some(g.forward(ids, past, &mut gc, device))
     } else {
@@ -811,7 +843,7 @@ fn mapped_run<C>(
     logits: bool,
 ) -> Option<Tensor<2>> {
     assert_eq!(cache.len(), g.state.len(), "forward: cache has {} entries, graph {}", cache.len(), g.state.len());
-    let mut gc = GraphCache { states: cache.drain(..).map(into).collect() };
+    let mut gc = GraphCache { states: cache.drain(..).map(into).collect(), tap: None };
     let out = if logits {
         Some(g.forward(ids, past, &mut gc, device))
     } else {
@@ -836,7 +868,7 @@ pub fn forward_embeds_mapped<C>(
     back: impl Fn(NodeState) -> C,
     hole: impl Fn() -> C,
 ) -> Option<Tensor<2>> {
-    let mut gc = GraphCache { states: cache.iter_mut().map(|c| into(std::mem::replace(c, hole()))).collect() };
+    let mut gc = GraphCache { states: cache.iter_mut().map(|c| into(std::mem::replace(c, hole()))).collect(), tap: None };
     let out = g.forward_embeds(x, past, &mut gc, device, need_logits);
     for (c, s) in cache.iter_mut().zip(gc.states) {
         *c = back(s);

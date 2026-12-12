@@ -648,6 +648,14 @@ pub async fn generate_loop(
 thread_local! {
     /// (drafted, kept) over this thread's speculative passes.
     pub(crate) static SPEC_STATS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    /// Draft windows the MTP drafter proposed (the rest were n-gram).
+    pub(crate) static SPEC_MTP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Draft windows the MTP drafter proposed on this thread since the last
+/// call; resets.
+pub fn take_mtp_windows() -> usize {
+    SPEC_MTP.with(|c| c.replace(0))
 }
 
 /// (drafted, kept) tokens over this thread's speculative passes since the
@@ -739,6 +747,19 @@ pub async fn speculative_loop<M: crate::models::CausalLm + ?Sized>(
 ) -> Result<Generated, String> {
     use crate::spec::{Drafter, Mode, PromptLookup, SpecCache, Window};
 
+    // Hand the trunk's hidden rows of the forward just run to the MTP
+    // drafter (positions `start..start + rows`).
+    fn feed<M: crate::models::CausalLm + ?Sized>(model: &M, cache: &M::Cache, mtp: &mut Option<Box<dyn Drafter + Send + '_>>, start: usize, rows: usize) {
+        if let Some(m) = mtp.as_mut()
+            && let Some(h) = model.last_hidden(cache)
+        {
+            let n = h.dims()[0].min(rows);
+            if n > 0 {
+                m.observe(start, h.narrow(0, 0, n));
+            }
+        }
+    }
+
     opts.validate();
     assert!(!prompt_ids.is_empty(), "speculative_loop: empty prompt");
     assert!(max_tokens >= 1, "speculative_loop: max_tokens must be >= 1");
@@ -750,6 +771,7 @@ pub async fn speculative_loop<M: crate::models::CausalLm + ?Sized>(
     let is_eos = |id: u32| model.is_eos(id);
     let mut cache = model.new_cache();
     let mut picker = Picker::new(opts);
+    let mut mtp = if mode == Mode::Off { None } else { model.mtp_drafter() };
 
     // Chunked prefill, exactly as `generate_loop`.
     let logits = {
@@ -771,6 +793,7 @@ pub async fn speculative_loop<M: crate::models::CausalLm + ?Sized>(
             } else {
                 model.forward_advance(ids, done, &mut cache, device);
             }
+            feed(model, &cache, &mut mtp, done, end - done);
             done = end;
         }
         last.expect("non-empty prompt")
@@ -793,6 +816,13 @@ pub async fn speculative_loop<M: crate::models::CausalLm + ?Sized>(
         mode,
         (mode == Mode::Auto).then(|| spec_key::<M>(vocab, device)),
     );
+    // The MTP drafter's own window: auto picks the drafter whose measured
+    // acceptance and cost promise more, probing the other now and then.
+    let mut mtp_window = Window::new(
+        mode,
+        (mode == Mode::Auto).then(|| format!("{}-mtp", spec_key::<M>(vocab, device))),
+    );
+    let mut steps = 0usize;
     let mut drafter = PromptLookup::default();
     let mut out: Vec<u32> = Vec::with_capacity(max_tokens);
     let mut history: Vec<u32> = prompt_ids.to_vec();
@@ -808,27 +838,53 @@ pub async fn speculative_loop<M: crate::models::CausalLm + ?Sized>(
         crate::workingset::note_context(past + pending.len());
 
         let left = max_tokens - out.len();
-        let t = if rows_ok { window.next(left) } else { 0 };
-        let draft = if t > 0 { drafter.propose(&history, t) } else { Vec::new() };
+        steps += 1;
+        let use_mtp = mtp.is_some()
+            && match mode {
+                Mode::Auto => match (mtp_window.score(), window.score()) {
+                    (None, _) => true,
+                    (Some(_), None) => false,
+                    (Some(a), Some(b)) => (a >= b) != steps.is_multiple_of(32),
+                },
+                _ => true,
+            };
+        let started = std::time::Instant::now();
+        let t = if !rows_ok {
+            0
+        } else if use_mtp {
+            mtp_window.next(left)
+        } else {
+            window.next(left)
+        };
+        let draft = match (&mut mtp, t > 0, use_mtp) {
+            (_, false, _) => Vec::new(),
+            (Some(m), true, true) => m.propose(&history, t),
+            _ => drafter.propose(&history, t),
+        };
+        if use_mtp && t > 0 {
+            SPEC_MTP.with(|c| c.set(c.get() + 1));
+        }
 
         if draft.is_empty() {
             // Plain step over whatever is pending (one token, or the kept
             // prefix a restored snapshot still has to see).
-            let started = std::time::Instant::now();
             let logits = {
                 let _s = crate::prof::scope("step");
                 model.forward(&pending, past, &mut cache, device)
             };
+            feed(model, &cache, &mut mtp, past, pending.len());
             past += pending.len();
             let rows = pending.len();
             pending.clear();
             next = check(picker.pick(logits, None, None, past, &is_eos).await?, past)?;
-            window.observe_plain(rows, started.elapsed().as_secs_f64());
+            let secs = started.elapsed().as_secs_f64();
+            window.observe_plain(rows, secs);
+            mtp_window.observe_plain(rows, secs);
             continue;
         }
 
-        // Verify: pending ++ draft in one pass.
-        let started = std::time::Instant::now();
+        // Verify: pending ++ draft in one pass (the clock started before
+        // drafting: a drafter's own cost counts against it).
         let truncatable = cache.can_truncate();
         let snapshot = (!truncatable).then(|| cache.snapshot());
         let p = pending.len();
@@ -847,6 +903,7 @@ pub async fn speculative_loop<M: crate::models::CausalLm + ?Sized>(
                 None => cache.truncate_to(past),
             }
             let logits = model.forward(&pending, past, &mut cache, device);
+            feed(model, &cache, &mut mtp, past, pending.len());
             past += pending.len();
             pending.clear();
             next = check(picker.pick(logits, None, None, past, &is_eos).await?, past)?;
@@ -857,7 +914,10 @@ pub async fn speculative_loop<M: crate::models::CausalLm + ?Sized>(
             let (d, k) = c.get();
             c.set((d + draft.len(), k + kept));
         });
-        window.observe_verify(ids.len(), draft.len(), kept, started.elapsed().as_secs_f64());
+        // Only rows whose inputs were committed are valid trunk states.
+        feed(model, &cache, &mut mtp, past, p + kept);
+        let w = if use_mtp { &mut mtp_window } else { &mut window };
+        w.observe_verify(ids.len(), draft.len(), kept, started.elapsed().as_secs_f64());
         let follow = check(follow, past + p + kept)?;
         for &d in &draft[..kept] {
             if let Emit::Stop(f) = emit(d, &mut out, &mut history, &mut on_token, &is_eos, max_tokens) {
@@ -878,6 +938,7 @@ pub async fn speculative_loop<M: crate::models::CausalLm + ?Sized>(
         next = follow;
     };
     window.save();
+    mtp_window.save();
     debug_assert!(out.len() <= max_tokens);
     Ok(Generated { ids: out, finish })
 }

@@ -162,6 +162,18 @@ pub struct PleNode {
     pub advance: bool,
 }
 
+/// See [`Block::MtpInput`].
+pub struct MtpInput {
+    /// `2E → E`.
+    pub eh_proj: Linear,
+    /// Over `E`.
+    pub enorm: RmsNorm,
+    /// Over the whole `S·E` row.
+    pub hnorm: RmsNorm,
+    pub streams: usize,
+    pub hidden: usize,
+}
+
 /// One canonical block.
 pub enum Block {
     /// Token ids → `[1, t, hidden]` (the graph's input).
@@ -246,13 +258,22 @@ pub enum Block {
     LogitSpan,
     /// The per-layer n-gram embedding.
     Ple(PleNode),
-    /// The sparse-attention (QSA) indexer ahead of an attention node: picks
-    /// the `top_k` keys each query attends to. With `past + t <= limit` the
-    /// pick is every key — dense attention, exactly — so the node passes its
-    /// input through; past the bound it refuses (the scorer is not built).
-    Indexer { limit: Option<usize> },
+    /// The sparse-attention (QSA) indexer ahead of an attention node
+    /// ([`crate::nn::qsa`]): caches its raw keys in state `state`, and
+    /// when a query would keep fewer than every visible cell, hands the
+    /// NEXT attention node a mask of the kept cells in place of the causal
+    /// mask. Passes its input through.
+    Indexer { indexer: Arc<crate::nn::qsa::QsaIndexer>, state: usize },
     /// A routed mixture plus shared expert over the shared pool.
     Routed(RoutedFfn),
+    /// A multi-token-prediction head's input: the input row is
+    /// `[embed(tok) (E) | h (S·E)]`; the output, per residual stream `s`,
+    /// `eh_proj(cat(enorm(embed), hnorm(h)[s]))` → `[b, t, S·E]` (`S` = 1
+    /// without hyper-connections: the plain `DeepSeek` MTP input).
+    MtpInput(MtpInput),
+    /// Pass-through that keeps a copy of its input as the forward's tapped
+    /// hidden state ([`super::GraphCache::tap`]): what an MTP drafter reads.
+    Tap,
     /// Pending: the shared `Conv1d` (shifted GEMM) — `nn::conv` on
     /// `claude/onboard-conv`.
     Conv1d(ConvSpec),
@@ -301,6 +322,8 @@ impl Block {
             Self::Ple(_) => "ple",
             Self::Indexer { .. } => "indexer",
             Self::Routed(_) => "routed_moe",
+            Self::MtpInput(_) => "mtp_input",
+            Self::Tap => "tap",
             Self::Conv1d(_) => "conv1d",
             Self::ConvT1d(_) => "conv_t1d",
             Self::Lstm { .. } => "lstm",
@@ -316,6 +339,7 @@ impl Block {
             Self::Delta { state, .. } => Some((*state, StateKind::Delta)),
             Self::ShortConv { state, .. } => Some((*state, StateKind::Conv)),
             Self::Ple(p) => Some((p.state, StateKind::Ple)),
+            Self::Indexer { state, .. } => Some((*state, StateKind::Index)),
             _ => None,
         }
     }
@@ -331,6 +355,8 @@ pub enum StateKind {
     Ple,
     /// A cross-attention memory's projected k/v (set once per input).
     Memory,
+    /// A QSA indexer's raw and pooled keys.
+    Index,
 }
 
 /// A diagnostic name on a node's output: what the graph trace prints and

@@ -151,7 +151,7 @@ impl Graph {
             && self.state.iter().all(|k| match k {
                 StateKind::Kv => true,
                 StateKind::Delta => !host_delta,
-                StateKind::Conv | StateKind::Ple | StateKind::Memory => false,
+                StateKind::Conv | StateKind::Ple | StateKind::Memory | StateKind::Index => false,
             })
             && self.nodes.iter().all(|n| n.device.as_ref().is_none_or(|d| d == device))
             && self.nodes.iter().all(|n| match &n.block {
@@ -212,7 +212,7 @@ impl Graph {
                         state: Tensor::<4>::zeros([slots, h, kk, v], (device, dtype)),
                     });
                 }
-                StateKind::Conv | StateKind::Ple | StateKind::Memory => unreachable!("static_ok refuses conv and PLE state"),
+                StateKind::Conv | StateKind::Ple | StateKind::Memory | StateKind::Index => unreachable!("static_ok refuses conv, PLE and indexer state"),
             }
         }
         GraphStatic { kv, delta, index, shape: (slots, max_ctx) }

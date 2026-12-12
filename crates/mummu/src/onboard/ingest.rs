@@ -452,6 +452,8 @@ pub fn qwen4exp(m: &crate::models::qwen4exp::LoadedQwen4exp) -> Graph {
         .map(|l| g.new_state(if c.is_attention(l) { StateKind::Kv } else { StateKind::Delta }))
         .collect();
     let ple_state = m.ple.as_ref().map(|_| g.new_state(StateKind::Ple));
+    let index_state: Vec<Option<usize>> =
+        m.model.layers.iter().map(|l| l.indexer.as_ref().map(|_| g.new_state(StateKind::Index))).collect();
     let last_ple = m.model.layers.iter().rposition(|l| l.ple.is_some());
 
     let n = g.push(Block::Embed(m.model.embed_tokens.clone()), &[], inp, Origin::Exact);
@@ -470,7 +472,9 @@ pub fn qwen4exp(m: &crate::models::qwen4exp::LoadedQwen4exp) -> Graph {
         g.tag(n, Tag::new(format!("hc_mixed-{li}")));
         match (&l.self_attn, &l.linear_attn) {
             (Some(attn), None) => {
-                g.push(Block::Indexer { limit: c.dense_attention_limit() }, &[inp], inp, Origin::Exact);
+                if let (Some(indexer), Some(state)) = (&l.indexer, index_state[li]) {
+                    g.push(Block::Indexer { indexer: Arc::clone(indexer), state }, &[inp], inp, Origin::Exact);
+                }
                 g.push(
                     Block::Attn {
                         attn: attn.clone(),
@@ -519,6 +523,10 @@ pub fn qwen4exp(m: &crate::models::qwen4exp::LoadedQwen4exp) -> Graph {
         let n = g.push(Block::HcCombine { streams }, &[res, out, mix], res, Origin::Exact);
         g.tag(n, Tag::new(format!("l_last-{li}")).groups(streams));
     }
+    // The MTP head reads the HC-wide residual before the final mixer.
+    if !m.model.mtp.is_empty() {
+        g.push(Block::Tap, &[res], res, Origin::Exact);
+    }
     // Every op after the last block is per token: only the head's rows.
     g.push(Block::LogitSpan, &[res], res, Origin::Exact);
     let n = g.push(Block::HcMix(m.model.output_hc.clone()), &[res], inp, Origin::Exact);
@@ -526,6 +534,85 @@ pub fn qwen4exp(m: &crate::models::qwen4exp::LoadedQwen4exp) -> Graph {
     g.push(Block::Head(Head::Linear(m.model.lm_head.clone())), &[inp], inp, Origin::Exact);
     g.finalize().expect("the qwen4exp graph is well-formed");
     g
+}
+
+/// A qwen4exp's first MTP block as a graph (llama.cpp `graph_mtp`):
+/// features `[embed(tok) | h]` → [`Block::MtpInput`] → the trunk-shaped
+/// attention block (HC mix, QSA indexer, gated attention, HC combine, HC
+/// mix, routed `MoE` on pool row `num_layers`, HC combine) → [`Block::Tap`]
+/// (the next draft step's `h`) → its HC head mixer → the shared lm head.
+/// `None` without MTP blocks.
+#[must_use]
+pub fn qwen4exp_mtp(m: &crate::models::qwen4exp::LoadedQwen4exp) -> Option<Graph> {
+    use super::ir::{MtpInput, RoutedFfn};
+    let c = &m.config;
+    let mtp = m.model.mtp.first()?;
+    let l = &mtp.block;
+    let li = c.num_layers;
+    let (e, streams) = (c.hidden_size, c.hyper_connection_count);
+    let mut g = Graph::new(Modality::CausalLm, e, c.vocab_size, vec![c.eos_token_id]);
+    let (res, mix, inp, out) = (0, 1, 2, 3);
+    let kv = g.new_state(StateKind::Kv);
+    let index = l.indexer.as_ref().map(|_| g.new_state(StateKind::Index));
+    #[allow(clippy::cast_possible_truncation)]
+    let eps = c.rms_norm_eps;
+    let norm = |gamma: &burn::tensor::Tensor<1>| {
+        let dim = gamma.dims()[0];
+        let mut n = crate::nn::rms_norm(dim, eps, &gamma.device());
+        n.gamma = burn::module::Param::from_tensor(gamma.clone());
+        n
+    };
+    g.push(Block::Features, &[], inp, Origin::Exact);
+    g.push(
+        Block::MtpInput(MtpInput { eh_proj: mtp.eh_proj.clone(), enorm: norm(&mtp.enorm), hnorm: norm(&mtp.hnorm), streams, hidden: e }),
+        &[inp],
+        res,
+        Origin::Exact,
+    );
+    g.push(Block::HcMix(l.hc_attn.clone()), &[res], mix, Origin::Exact);
+    g.push(Block::Narrow { start: 0, len: e }, &[mix], inp, Origin::Exact);
+    if let (Some(indexer), Some(state)) = (&l.indexer, index) {
+        g.push(Block::Indexer { indexer: Arc::clone(indexer), state }, &[inp], inp, Origin::Exact);
+    }
+    g.push(
+        Block::Attn {
+            attn: l.self_attn.clone().expect("an MTP block is attention"),
+            kind: AttnKind::Causal,
+            shape: c.head_shape(),
+            rope: Some(Rope { dim: c.rope_dim, theta: c.rope_theta }),
+            output_gate: true,
+            state: kv,
+            had: None,
+        },
+        &[inp],
+        out,
+        Origin::Exact,
+    );
+    g.push(Block::HcCombine { streams }, &[res, out, mix], res, Origin::Exact);
+    g.push(Block::HcMix(l.hc_ffn.clone()), &[res], mix, Origin::Exact);
+    g.push(Block::Narrow { start: 0, len: e }, &[mix], inp, Origin::Exact);
+    g.push(
+        Block::Routed(RoutedFfn {
+            router: l.router.clone(),
+            n_experts: c.expert_count,
+            top_k: c.expert_used_count,
+            route: crate::models::qwen4exp::experts::route_members,
+            pool: Arc::clone(&m.pool),
+            layer: li,
+            shared_gate: Some(l.shared_expert_gate.clone()),
+            next_router: None,
+        }),
+        &[inp],
+        out,
+        Origin::Exact,
+    );
+    g.push(Block::HcCombine { streams }, &[res, out, mix], res, Origin::Exact);
+    g.push(Block::Tap, &[res], res, Origin::Exact);
+    g.push(Block::LogitSpan, &[res], res, Origin::Exact);
+    g.push(Block::HcMix(mtp.head_hc.clone()), &[res], inp, Origin::Exact);
+    g.push(Block::Head(Head::Linear(m.model.lm_head.clone())), &[inp], inp, Origin::Exact);
+    g.finalize().expect("the qwen4exp MTP graph is well-formed");
+    Some(g)
 }
 
 /// Whisper as an encoder–decoder pair of graphs, sharing `m`'s weights:

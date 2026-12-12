@@ -18,6 +18,7 @@ pub mod diag;
 pub mod ingest;
 pub mod ir;
 pub mod moe;
+pub mod mtp;
 pub mod pool;
 pub mod static_step;
 pub mod teacher;

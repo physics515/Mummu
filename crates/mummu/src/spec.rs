@@ -143,6 +143,8 @@ impl SpecCache for Qwen4expCache {
             layers: snapshot_qwen35(&self.layers),
             ple_conv: self.ple_conv.clone(),
             ple_history: self.ple_history.clone(),
+            index: self.index.clone(),
+            hidden: self.hidden.clone(),
             position: self.position,
         }
     }
@@ -153,6 +155,12 @@ impl SpecCache for Qwen4expCache {
 pub trait Drafter {
     /// Up to `max` tokens likely to follow `history` (may be fewer, or none).
     fn propose(&mut self, history: &[u32], max: usize) -> Vec<u32>;
+
+    /// The trunk's hidden rows for positions `start..start + rows` (each
+    /// row computed with the committed token at its position as input).
+    /// Re-observing a position replaces what was seen there. Drafters that
+    /// read only tokens ignore it.
+    fn observe(&mut self, _start: usize, _hidden: burn::tensor::Tensor<2>) {}
 }
 
 /// Prompt-lookup (n-gram) drafting: find the most recent earlier place the
@@ -266,6 +274,13 @@ impl Window {
         let tokens = (1.0 - a.powi(i32::try_from(t).ok()? + 1)) / (1.0 - a);
         let cost = c1 + pr.max(0.0) * t as f64;
         Some(tokens / cost * c1)
+    }
+
+    /// The best expected speed-up over plain decoding across windows, once
+    /// both acceptance and per-pass cost are measured.
+    #[must_use]
+    pub fn score(&self) -> Option<f64> {
+        (1..=MAX_WINDOW).filter_map(|t| self.gain(t)).reduce(f64::max)
     }
 
     /// The window to draft now (0: decode plainly). `left` caps it at the

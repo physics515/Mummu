@@ -9,6 +9,7 @@ mod attention;
 pub mod conv;
 pub mod hyper;
 pub mod ple;
+pub mod qsa;
 pub mod gdn;
 mod linear;
 mod mlp;

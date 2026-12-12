@@ -268,13 +268,32 @@ pub struct Qwen4expConfig {
     pub attention_compress_ratios: Vec<usize>,
     /// The tokenizer EOS (`tokenizer.ggml.eos_token_id`).
     pub eos_token_id: u32,
+    /// `qwen4exp.nextn_predict_layers` (absent → 0): the multi-token
+    /// prediction blocks stored AFTER the trunk, at
+    /// `blk.{num_layers}..blk.{num_layers + mtp_layers}`. `num_layers`
+    /// counts the trunk only.
+    pub mtp_layers: usize,
+    /// The compress ratio of each MTP block (`compress_ratios` past the
+    /// trunk); same meaning as [`Self::attention_compress_ratios`].
+    pub mtp_compress_ratios: Vec<usize>,
 }
 
 impl Qwen4expConfig {
     /// Is `layer` a full-attention layer (as opposed to Gated `DeltaNet`)?
     #[must_use]
     pub const fn is_attention(&self, layer: usize) -> bool {
-        (layer + 1).is_multiple_of(self.full_attention_interval)
+        // The MTP blocks after the trunk are attention blocks.
+        layer >= self.num_layers || (layer + 1).is_multiple_of(self.full_attention_interval)
+    }
+
+    /// The QSA compress ratio of block `layer` (trunk or MTP; 0 = dense).
+    #[must_use]
+    pub fn compress_ratio(&self, layer: usize) -> usize {
+        if layer < self.num_layers {
+            self.attention_compress_ratios[layer]
+        } else {
+            self.mtp_compress_ratios.get(layer - self.num_layers).copied().unwrap_or(0)
+        }
     }
 
     /// q/k projection width in the `DeltaNet` mix.
@@ -423,7 +442,17 @@ impl Qwen4expConfig {
         let vocab_size = usize::try_from(*embd.dims.get(1).ok_or("token_embd is not 2-D")?)
             .expect("vocab fits usize");
 
-        let num_layers = usize_at("qwen4exp.block_count")?;
+        let block_count = usize_at("qwen4exp.block_count")?;
+        // The MTP (nextn) blocks ride after the trunk in the same block
+        // numbering; the trunk is everything before them.
+        let mtp_layers = f
+            .get("qwen4exp.nextn_predict_layers")
+            .and_then(non_negative)
+            .map_or(Ok(0), |v| usize::try_from(v).map_err(|_| "nextn_predict_layers does not fit usize".to_string()))?;
+        let num_layers = block_count
+            .checked_sub(mtp_layers)
+            .filter(|&n| n > 0)
+            .ok_or_else(|| format!("{mtp_layers} MTP layers leave no trunk of {block_count} blocks"))?;
         let full_attention_interval = usize_at("qwen4exp.full_attention_interval")?;
         if full_attention_interval == 0 {
             return Err("full_attention_interval must be non-zero".into());
@@ -437,7 +466,8 @@ impl Qwen4expConfig {
         }
 
         let ple_layers = ple_layers(f, num_layers)?;
-        let attention_compress_ratios = compress_ratios(f, num_layers)?;
+        let mut attention_compress_ratios = compress_ratios(f, block_count)?;
+        let mtp_compress_ratios = attention_compress_ratios.split_off(num_layers);
         let PleHashArrays {
             multipliers: ple_layer_multipliers,
             head_offsets: ple_head_offsets,
@@ -491,6 +521,8 @@ impl Qwen4expConfig {
                 .map(|v| u32::try_from(v).map_err(|_| "PLE image token id does not fit u32"))
                 .transpose()?,
             attention_compress_ratios,
+            mtp_layers,
+            mtp_compress_ratios,
             eos_token_id: u32::try_from(
                 f.get("tokenizer.ggml.eos_token_id")
                     .and_then(GgufValue::as_u64)
@@ -629,6 +661,8 @@ mod tests {
                 .map(|l| if (l + 1) % 4 == 0 { 4 } else { 0 })
                 .collect(),
             eos_token_id: 248_046,
+            mtp_layers: 0,
+            mtp_compress_ratios: Vec::new(),
         }
     }
 
