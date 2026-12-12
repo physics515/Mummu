@@ -613,6 +613,25 @@ impl CausalLm for LoadedLfm2 {
             },
         )
     }
+
+    fn forward_advance(&self, new_ids: &[u32], past: usize, cache: &mut Self::Cache, device: &Device) {
+        crate::onboard::run::advance_mapped(
+            self.onboarded(),
+            new_ids,
+            past,
+            cache,
+            device,
+            |c| match c {
+                HybridKv::Attn(kv) => crate::onboard::NodeState::Kv(*kv),
+                HybridKv::Conv(st) => crate::onboard::NodeState::Conv(*st),
+            },
+            |n| match n {
+                crate::onboard::NodeState::Kv(kv) => HybridKv::Attn(Box::new(kv)),
+                crate::onboard::NodeState::Conv(st) => HybridKv::Conv(Box::new(st)),
+                crate::onboard::NodeState::Delta(_) | crate::onboard::NodeState::Ple(_) | crate::onboard::NodeState::Memory(_) => unreachable!("LFM2 has no delta layers"),
+            },
+        );
+    }
 }
 
 /// The hand-written forward the graph replaced — the parity reference.

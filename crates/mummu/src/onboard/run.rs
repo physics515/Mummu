@@ -84,6 +84,7 @@ impl SpecCache for GraphCache {
 }
 
 /// Position tables shared by every attention node with the same `RoPE`.
+#[derive(Clone)]
 pub(super) struct Positions {
     tables: Vec<((usize, u32), (Tensor<4>, Tensor<4>))>,
     mask: Option<Tensor<4>>,
@@ -184,11 +185,52 @@ impl Graph {
 
     /// One walk over the nodes, dynamic or static (see [`Exec`]).
     pub(super) fn walk(&self, cx: &mut Exec<'_>, device: &Device, until: &Until) -> Result<Tensor<2>, Tensor<3>> {
+        let _s = crate::prof::scope("forward");
         let mut slots: Vec<Option<Tensor<3>>> = vec![None; self.num_slots];
+        let mut diag = Diag {
+            pools: match cx {
+                Exec::Dynamic { ids, .. } if ids.len() > 1 && super::diag::pool_trace() => Some(super::diag::PoolTrace::default()),
+                _ => None,
+            },
+            ..Diag::default()
+        };
+        let out = self.walk_span(cx, device, until, &mut slots, 0..self.nodes.len(), &mut diag);
+        if let (Some(p), Exec::Dynamic { ids, past, .. }) = (diag.pools.as_mut(), &*cx) {
+            p.report(ids.len(), *past);
+        }
+        if let Some(t) = &diag.tally {
+            t.report();
+        }
+        out.unwrap_or_else(|| Err(slots[diag.last].take().expect("graph wrote its last slot")))
+    }
+
+    /// Nodes `span` over `slots`: `Some` when a head returned (or the
+    /// hidden state stopped at one), `None` at the end of the span.
+    #[allow(clippy::too_many_lines)]
+    fn walk_span(
+        &self,
+        cx: &mut Exec<'_>,
+        device: &Device,
+        until: &Until,
+        slots: &mut [Option<Tensor<3>>],
+        span: std::ops::Range<usize>,
+        diag: &mut Diag,
+    ) -> Option<Result<Tensor<2>, Tensor<3>>> {
         let mut spliced = false;
-        let mut last = 0;
-        for (ni, n) in self.nodes.iter().enumerate() {
+        for ni in span {
+            let n = &self.nodes[ni];
+            let _s = crate::prof::scope(n.block.name());
             let nd = n.device.as_ref().unwrap_or(device);
+            // Lookahead verify: this FFN's input was predicted while the
+            // previous remote FFN drained — score the prediction.
+            if let Some((at, spec)) = diag.spec.take() {
+                if at == ni {
+                    let exact = slots[n.inputs[0]].as_ref().expect("slot written");
+                    diag.tally.get_or_insert_with(Default::default).add(&spec, exact);
+                } else {
+                    diag.spec = Some((at, spec));
+                }
+            }
             let mut arg = |k: usize| -> Tensor<3> {
                 let s = n.inputs[k];
                 let t = if n.take[k] {
@@ -306,21 +348,102 @@ impl Graph {
                 },
                 Block::Ffn(p) => {
                     let x = arg(0);
+                    // The residual the FFN adds onto (a remote FFN's second
+                    // input): the residual probe and lookahead verify read it.
+                    let resid = (n.inputs.len() > 1).then(|| arg(1));
                     let [b, tt, h] = x.dims();
                     let xt = x.reshape([b * tt, h]);
                     if let Some(r) = &p.remote
                         && let Some(sched) = r.plan.as_ref().and_then(|plan| plan.layers.get(r.layer))
                     {
+                        let _s = crate::prof::scope("glue.sched");
                         r.pool.apply_schedule(r.layer, sched, nd);
                     }
-                    p.pool.lookahead_dense(p.layer, &xt, nd);
-                    let mut y = p.pool.run_dense(p.layer, xt.clone(), None).expect("a converted FFN has experts");
-                    if let Some(r) = &p.remote {
-                        r.pool.lookahead_dense(r.layer, &xt, nd);
-                        if let Some(more) = r.pool.run_dense(r.layer, xt, None) {
-                            let yd = y.device();
-                            y = y.add(more.to_device(&yd));
+                    // ENQUEUE-FIRST (exact mode): the remote share goes to its
+                    // devices before the local share runs, so they overlap;
+                    // the join comes after. The routed (skip) path needs the
+                    // local share's gate energy first and stays sequential.
+                    let pending = p.remote.as_ref().filter(|r| !r.pool.routed()).and_then(|r| {
+                        let _s = crate::prof::scope("ffn.enqueue");
+                        if crate::nn::trace_layer() == Some(r.layer) && tt == 1 {
+                            eprintln!("[tl] enqueue {}", crate::nn::trace_us());
                         }
+                        let pending = r.pool.run_dense_pending(r.layer, &xt);
+                        r.pool.lookahead_dense(r.layer, &xt, nd);
+                        pending
+                    });
+                    p.pool.lookahead_dense(p.layer, &xt, nd);
+                    let local = p.pool.run_dense(p.layer, xt.clone(), None).expect("a converted FFN has experts");
+                    let remote = match (&p.remote, pending) {
+                        (_, Some(pending)) => {
+                            if super::diag::lookahead_verify()
+                                && let Some(resid) = &resid
+                                && let Exec::Dynamic { ids, past, cache, pos, .. } = &mut *cx
+                                && let Some(next) = self.nodes[ni + 1..].iter().position(|m| matches!(m.block, Block::Ffn(_))).map(|k| ni + 1 + k)
+                            {
+                                // RADIAL LOOKAHEAD: the next layer's trunk on
+                                // the local prefix, on scratch state, while
+                                // the remote share drains.
+                                let _s = crate::prof::scope("spec.trunk");
+                                let mut snap = cache.snapshot();
+                                let mut spec_slots = slots.to_vec();
+                                spec_slots[n.output] = Some(local.clone().reshape([b, tt, h]));
+                                for (k, &s) in n.inputs.iter().enumerate() {
+                                    if spec_slots[s].is_none() {
+                                        spec_slots[s] = Some(if k == 0 { xt.clone().reshape([b, tt, h]) } else { resid.clone() });
+                                    }
+                                }
+                                let mut scx = Exec::Dynamic { ids: *ids, past: *past, cache: &mut snap, pos: pos.clone(), embeds: None };
+                                let mut sd = Diag::default();
+                                let _ = self.walk_span(&mut scx, device, &Until::Hidden, &mut spec_slots, ni + 1..next, &mut sd);
+                                if let Some(spec) = spec_slots[self.nodes[next].inputs[0]].take() {
+                                    diag.spec = Some((next, spec));
+                                }
+                            }
+                            let _s = crate::prof::scope("glue.merge");
+                            let tl = p.remote.as_ref().is_some_and(|r| crate::nn::trace_layer() == Some(r.layer)) && tt == 1;
+                            if tl {
+                                eprintln!("[tl] join-start {}", crate::nn::trace_us());
+                            }
+                            let r = pending.resolve();
+                            if tl {
+                                eprintln!("[tl] join-done {}", crate::nn::trace_us());
+                            }
+                            r
+                        }
+                        (Some(r), None) => {
+                            let _s = crate::prof::scope("ffn.remote");
+                            r.pool.lookahead_dense(r.layer, &xt, nd);
+                            // The local share's gate energy: what the shared
+                            // router's coverage counts as already done.
+                            let energy: Vec<f32> = if r.pool.routed() {
+                                let host: Vec<f32> = xt.clone().into_data().convert::<f32>().try_to_vec::<f32>().expect("FFN input read back");
+                                (0..p.pool.row_len(p.layer)).fold(vec![0f32; b * tt], |mut acc, e| {
+                                    for (a, v) in acc.iter_mut().zip(p.pool.get(p.layer, e).gate_energy(&host, b * tt, h)) {
+                                        *a += v;
+                                    }
+                                    acc
+                                })
+                            } else {
+                                Vec::new()
+                            };
+                            let skip = r.pool.routed().then_some((0.0, energy.as_slice()));
+                            r.pool.run_dense(r.layer, xt, skip)
+                        }
+                        (None, None) => None,
+                    };
+                    let mut y = local;
+                    if let Some(more) = remote {
+                        let yd = y.device();
+                        let more = more.to_device(&yd);
+                        if super::diag::residual_probe()
+                            && tt == 1
+                            && let Some(resid) = &resid
+                        {
+                            let a = resid.clone().to_device(&yd).add(y.clone().reshape([b, tt, h]));
+                            super::diag::residual_probe_report(p.remote.as_ref().map_or(p.layer, |r| r.layer), a, &more.clone().reshape([b, tt, h]));
+                        }
+                        y = y.add(more);
                     }
                     y.reshape([b, tt, h])
                 }
@@ -403,7 +526,7 @@ impl Graph {
                 Block::Head(head) => {
                     let x = arg(0);
                     if matches!(until, Until::Hidden) {
-                        return Err(x);
+                        return Some(Err(x));
                     }
                     let rows = match cx {
                         Exec::Dynamic { .. } => crate::models::logit_rows(x, self.hidden),
@@ -412,8 +535,11 @@ impl Graph {
                             x.reshape([k, self.hidden])
                         }
                     };
-                    return Ok(match head {
-                        Head::Linear(l) => crate::nn::linear2(l, rows),
+                    let _s = crate::prof::scope("lm_head");
+                    let logits = match head {
+                        // The bounded-exact host head (SPEC P4.3/P4.4) when
+                        // serve opted in and the weight is packed on flex.
+                        Head::Linear(l) => crate::nn::try_q4s_head(&rows, &l.weight.val()).unwrap_or_else(|| crate::nn::linear2(l, rows)),
                         // Run where the table lives; move only the logits.
                         Head::Tied => {
                             let table = self.embed_weight();
@@ -421,17 +547,30 @@ impl Graph {
                             let td = table.device();
                             rows.to_device(&td).matmul(table.swap_dims(0, 1)).to_device(&out)
                         }
-                    });
+                    };
+                    // Teacher compare of the logits (never replaced).
+                    if super::teacher::active() && logits.dims()[0] == 1 {
+                        let v = logits.dims()[1];
+                        let _ = super::teacher::teach("result_output", 0, logits.clone().reshape([1, 1, v]));
+                    }
+                    return Some(Ok(logits));
                 }
                 Block::Conv1d(_) | Block::ConvT1d(_) => {
                     unimplemented!("Conv1d/ConvT1d lower onto the shared nn conv (claude/onboard-conv)")
                 }
                 Block::Lstm { .. } => unimplemented!("Lstm is a distillation reference, not a run target"),
             };
+            let y = match &n.tag {
+                Some(tag) => tagged(tag, y),
+                None => y,
+            };
+            if let Some(p) = diag.pools.as_mut() {
+                p.sample(nd);
+            }
             slots[n.output] = Some(y);
-            last = n.output;
+            diag.last = n.output;
         }
-        Err(slots[last].take().expect("graph wrote its last slot"))
+        None
     }
 
     /// The final hidden state of every new position, `[1, t, hidden]` (what
@@ -517,6 +656,30 @@ impl Graph {
     }
 }
 
+/// Per-walk diagnostic state.
+#[derive(Default)]
+struct Diag {
+    last: usize,
+    pools: Option<super::diag::PoolTrace>,
+    /// Lookahead verify: the predicted input of FFN node `.0`.
+    spec: Option<(usize, Tensor<3>)>,
+    tally: Option<super::diag::LookaheadTally>,
+}
+
+/// A tagged node's output through the diagnostics (teacher forcing, graph
+/// trace, layer trace); unchanged unless one is on.
+fn tagged(tag: &super::ir::Tag, y: Tensor<3>) -> Tensor<3> {
+    let y = match tag.ple_out {
+        Some(layer) => super::teacher::teach_ple_out(layer, y),
+        None => super::teacher::teach(&tag.name, tag.occ, y),
+    };
+    if super::diag::trace_enabled() {
+        super::diag::trace3(&tag.name, &y, tag.groups);
+    }
+    crate::nn::trace_tensor(&tag.name, &y);
+    y
+}
+
 impl CausalLm for Graph {
     type Cache = GraphCache;
 
@@ -528,6 +691,12 @@ impl CausalLm for Graph {
         debug_assert_eq!(self.modality, Modality::CausalLm);
         self.run(new_ids, past, cache, device, &Until::Logits)
             .expect("a causal-LM graph ends in a Head")
+    }
+
+    /// The caches advance; the head (and nothing after the last block's
+    /// output) is skipped.
+    fn forward_advance(&self, new_ids: &[u32], past: usize, cache: &mut Self::Cache, device: &Device) {
+        let _ = self.run(new_ids, past, cache, device, &Until::Hidden);
     }
 
     fn is_eos(&self, id: u32) -> bool {
@@ -575,10 +744,25 @@ fn routed(r: &super::ir::RoutedFfn, x: Tensor<3>) -> Tensor<3> {
 /// # Panics
 /// `g` has non-KV state, or `cache` does not hold one entry per state.
 pub fn forward_kv(g: &Graph, ids: &[u32], past: usize, cache: &mut Vec<LayerKv>, device: &Device) -> Tensor<2> {
+    kv_run(g, ids, past, cache, device, true).expect("logits asked")
+}
+
+/// [`CausalLm::forward_advance`] of `g` over a plain per-layer KV cache
+/// (see [`forward_kv`]): no head.
+pub fn advance_kv(g: &Graph, ids: &[u32], past: usize, cache: &mut Vec<LayerKv>, device: &Device) {
+    let _ = kv_run(g, ids, past, cache, device, false);
+}
+
+fn kv_run(g: &Graph, ids: &[u32], past: usize, cache: &mut Vec<LayerKv>, device: &Device, logits: bool) -> Option<Tensor<2>> {
     assert!(g.state.iter().all(|k| *k == StateKind::Kv), "forward_kv: graph has non-KV state");
     assert_eq!(cache.len(), g.state.len(), "forward_kv: cache has {} layers, graph {}", cache.len(), g.state.len());
     let mut gc = GraphCache { states: cache.drain(..).map(NodeState::Kv).collect() };
-    let out = g.forward(ids, past, &mut gc, device);
+    let out = if logits {
+        Some(g.forward(ids, past, &mut gc, device))
+    } else {
+        g.forward_advance(ids, past, &mut gc, device);
+        None
+    };
     cache.extend(gc.states.into_iter().map(|s| match s {
         NodeState::Kv(kv) => kv,
         _ => unreachable!("checked above"),
@@ -598,9 +782,42 @@ pub fn forward_mapped<C>(
     into: impl Fn(C) -> NodeState,
     back: impl Fn(NodeState) -> C,
 ) -> Tensor<2> {
+    mapped_run(g, ids, past, cache, device, into, back, true).expect("logits asked")
+}
+
+/// [`CausalLm::forward_advance`] over a model's own cache type (see
+/// [`forward_mapped`]): no head.
+pub fn advance_mapped<C>(
+    g: &Graph,
+    ids: &[u32],
+    past: usize,
+    cache: &mut Vec<C>,
+    device: &Device,
+    into: impl Fn(C) -> NodeState,
+    back: impl Fn(NodeState) -> C,
+) {
+    let _ = mapped_run(g, ids, past, cache, device, into, back, false);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mapped_run<C>(
+    g: &Graph,
+    ids: &[u32],
+    past: usize,
+    cache: &mut Vec<C>,
+    device: &Device,
+    into: impl Fn(C) -> NodeState,
+    back: impl Fn(NodeState) -> C,
+    logits: bool,
+) -> Option<Tensor<2>> {
     assert_eq!(cache.len(), g.state.len(), "forward: cache has {} entries, graph {}", cache.len(), g.state.len());
     let mut gc = GraphCache { states: cache.drain(..).map(into).collect() };
-    let out = g.forward(ids, past, &mut gc, device);
+    let out = if logits {
+        Some(g.forward(ids, past, &mut gc, device))
+    } else {
+        g.forward_advance(ids, past, &mut gc, device);
+        None
+    };
     cache.extend(gc.states.into_iter().map(back));
     out
 }

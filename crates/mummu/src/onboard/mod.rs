@@ -14,11 +14,13 @@
 //! 4. [`moe`] — every dense FFN converted to experts on onboarding; the
 //!    expert pool is the only FFN path (keep-all exact).
 
+pub mod diag;
 pub mod ingest;
 pub mod ir;
 pub mod moe;
 pub mod pool;
 pub mod static_step;
+pub mod teacher;
 pub mod run;
 
 pub use ir::{AttnKind, Block, Graph, Head, Modality, Node, Origin, Slot, StateKind};

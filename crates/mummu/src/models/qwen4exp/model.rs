@@ -42,7 +42,7 @@ use super::experts::{self, RoutedExperts};
 use super::hc::HyperConnection;
 use super::ple::{PLE_TABLE_TENSOR, PleBlock, PleConvState, PleHash, PleTable, PleWeights};
 #[cfg(test)]
-use super::teacher;
+use crate::onboard::teacher;
 use crate::gguf::GgufFile;
 use crate::import::ImportError;
 use crate::models::CausalLm;
@@ -57,55 +57,8 @@ use crate::quant::QuantPolicy;
 
 // ---- Trace (parity debugging) ------------------------------------------------
 
-/// `MUMMU_QWEN4EXP_TRACE=1`: print the named intermediates llama.cpp's
-/// `llama-eval-callback` prints (whole-tensor sum, last-token first/last 3
-/// values per stream), so a parity failure can be walked to the FIRST op
-/// that diverges instead of guessed at. One env read per process.
 #[cfg(test)]
-pub(super) fn trace_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("MUMMU_QWEN4EXP_TRACE")
-            .is_ok_and(|v| !(v.is_empty() || v == "0" || v.eq_ignore_ascii_case("off")))
-    })
-}
-
-/// Print one `[b, t, W]` intermediate: the sum over every element, then the
-/// last token's `W / groups`-wide slices (stream-major for HC tensors) as
-/// the first and last three values at 4 decimals — the reference summary's
-/// format. Call only under [`trace_enabled`] (it reads the tensor back).
-#[cfg(test)]
-pub(super) fn trace3(name: &str, x: &Tensor<3>, groups: usize) {
-    let [batch, tokens, width] = x.dims();
-    let vals = x
-        .clone()
-        .into_data()
-        .convert::<f32>()
-        .try_into_vec::<f32>()
-        .expect("trace readback");
-    let sum: f64 = vals.iter().map(|&v| f64::from(v)).sum();
-    eprintln!("[qwen4exp-trace] {name}: ne=[{batch}, {tokens}, {width}] sum={sum:.6}");
-    let last = &vals[(batch * tokens - 1) * width..];
-    let group_width = width / groups.max(1);
-    for group in 0..groups.max(1) {
-        let slice = &last[group * group_width..(group + 1) * group_width];
-        let fmt = |v: &[f32]| {
-            v.iter()
-                .map(|val| format!("{val:.4}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        if slice.len() <= 6 {
-            eprintln!("[qwen4exp-trace]   [{}]", fmt(slice));
-        } else {
-            eprintln!(
-                "[qwen4exp-trace]   [{}, ..., {}]",
-                fmt(&slice[..3]),
-                fmt(&slice[slice.len() - 3..])
-            );
-        }
-    }
-}
+use crate::onboard::diag::{trace_enabled, trace3};
 
 // ---- The trunk tensor map ----------------------------------------------------
 

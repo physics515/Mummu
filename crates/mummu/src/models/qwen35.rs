@@ -1614,6 +1614,11 @@ impl CausalLm for LoadedQwen35 {
     ) -> Tensor<2> {
         crate::onboard::run::forward_mapped(self.onboarded(), new_ids, past, cache, device, hybrid_into, hybrid_back)
     }
+
+    /// Non-final prefill chunks skip the final norm and head.
+    fn forward_advance(&self, new_ids: &[u32], past: usize, cache: &mut Self::Cache, device: &Device) {
+        crate::onboard::run::advance_mapped(self.onboarded(), new_ids, past, cache, device, hybrid_into, hybrid_back);
+    }
 }
 
 fn hybrid_into(c: Qwen35Kv) -> crate::onboard::NodeState {

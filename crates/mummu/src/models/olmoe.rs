@@ -587,6 +587,10 @@ impl CausalLm for LoadedOlmoe {
     ) -> Tensor<2> {
         crate::onboard::run::forward_kv(self.onboarded(), new_ids, past, cache, device)
     }
+
+    fn forward_advance(&self, new_ids: &[u32], past: usize, cache: &mut Self::Cache, device: &Device) {
+        crate::onboard::run::advance_kv(self.onboarded(), new_ids, past, cache, device);
+    }
 }
 
 /// The hand-written forward the graph replaced — the parity reference.

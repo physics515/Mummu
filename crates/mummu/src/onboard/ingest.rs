@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use burn::nn::{Embedding, Linear, RmsNorm};
 
-use super::ir::{AttnKind, Block, Folds, Graph, Head, Modality, Origin, Remote, Rope, Rot, StateKind};
+use super::ir::{AttnKind, Block, Folds, Graph, Head, Modality, Origin, Remote, Rope, Rot, StateKind, Tag};
 use crate::models::qwen2::LoadedQwen2;
 use crate::models::minilm::LoadedMiniLm;
 use crate::models::qwen3::{LoadedQwen3, Qwen3, Qwen3Config};
@@ -101,7 +101,7 @@ impl PreNormDecoder {
             })
             .collect();
         let mut parts = super::moe::convert_folded(&mlps, &folds).into_iter();
-        for l in self.layers {
+        for (li, l) in self.layers.into_iter().enumerate() {
             let first = g.nodes.len();
             g.push(Block::RmsNorm(l.attn_norm), &[X], H, Origin::Exact);
             let mixer = match l.attn {
@@ -117,20 +117,26 @@ impl PreNormDecoder {
                 Mixer::Conv(conv, kernel) => Block::ShortConv { conv, kernel, state: g.new_state(StateKind::Conv) },
                 Mixer::Delta(net, cfg) => Block::Delta { net, cfg, state: g.new_state(StateKind::Delta), had: l.had.clone() },
             };
-            g.push(mixer, &[H], H, Origin::Exact);
+            let m = g.push(mixer, &[H], H, Origin::Exact);
+            g.tag(m, Tag::new(format!("block_out-{li}")));
             g.push(Block::Add, &[X, H], X, Origin::Exact);
             g.push(Block::RmsNorm(l.ffn_norm), &[X], H, Origin::Exact);
             match l.ffn {
                 Ffn::Dense(_) => {
                     let mut part = parts.next().expect("one part per dense FFN");
                     part.remote = l.remote;
-                    g.push(Block::Ffn(part), &[H], H, Origin::Partitioned { score: 1.0 });
+                    // A remote share also reads the residual (probe, lookahead verify).
+                    let inputs: &[usize] = if part.remote.is_some() { &[H, X] } else { &[H] };
+                    let f = g.push(Block::Ffn(part), inputs, H, Origin::Partitioned { score: 1.0 });
+                    g.tag(f, Tag::new(format!("ffn_out-{li}")));
                 }
                 Ffn::Moe { ffn, top_k, norm_topk_prob, pool } => {
-                    g.push(Block::Moe { ffn, top_k, norm_topk_prob, pool }, &[H], H, Origin::Exact);
+                    let f = g.push(Block::Moe { ffn, top_k, norm_topk_prob, pool }, &[H], H, Origin::Exact);
+                    g.tag(f, Tag::new(format!("ffn_out-{li}")));
                 }
             }
-            g.push(Block::Add, &[X, H], X, Origin::Exact);
+            let a = g.push(Block::Add, &[X, H], X, Origin::Exact);
+            g.tag(a, Tag::new(format!("l_out-{li}")));
             for n in &mut g.nodes[first..] {
                 n.device.clone_from(&l.device);
             }
@@ -448,17 +454,20 @@ pub fn qwen4exp(m: &crate::models::qwen4exp::LoadedQwen4exp) -> Graph {
     let ple_state = m.ple.as_ref().map(|_| g.new_state(StateKind::Ple));
     let last_ple = m.model.layers.iter().rposition(|l| l.ple.is_some());
 
-    g.push(Block::Embed(m.model.embed_tokens.clone()), &[], inp, Origin::Exact);
+    let n = g.push(Block::Embed(m.model.embed_tokens.clone()), &[], inp, Origin::Exact);
+    g.tag(n, Tag::new("model.input_embed"));
     g.push(Block::HcExpand { streams }, &[inp], res, Origin::Exact);
     let shape = c.head_shape();
     for (li, l) in m.model.layers.iter().enumerate() {
         if let Some(block) = &l.ple {
             let input = Arc::clone(m.ple.as_ref().expect("a PLE block implies a PLE store"));
             let state = ple_state.expect("a PLE block implies a PLE store");
-            g.push(Block::Ple(PleNode { block: block.clone(), input, state, advance: last_ple == Some(li) }), &[res], res, Origin::Exact);
+            let n = g.push(Block::Ple(PleNode { block: block.clone(), input, state, advance: last_ple == Some(li) }), &[res], res, Origin::Exact);
+            g.tag(n, Tag { ple_out: Some(li), ..Tag::new(format!("ple_out-{li}")).groups(streams) });
         }
         g.push(Block::HcMix(l.hc_attn.clone()), &[res], mix, Origin::Exact);
-        g.push(Block::Narrow { start: 0, len: e }, &[mix], inp, Origin::Exact);
+        let n = g.push(Block::Narrow { start: 0, len: e }, &[mix], inp, Origin::Exact);
+        g.tag(n, Tag::new(format!("hc_mixed-{li}")));
         match (&l.self_attn, &l.linear_attn) {
             (Some(attn), None) => {
                 g.push(Block::Indexer { limit: c.dense_attention_limit() }, &[inp], inp, Origin::Exact);
@@ -476,15 +485,20 @@ pub fn qwen4exp(m: &crate::models::qwen4exp::LoadedQwen4exp) -> Graph {
                     out,
                     Origin::Exact,
                 );
+                let n = g.nodes.len() - 1;
+                g.tag(n, Tag::new(format!("attn_output-{li}")));
             }
             (None, Some(net)) => {
-                g.push(Block::Delta { net: net.clone(), cfg: m.gdn.clone(), state: layer_state[li], had: None }, &[inp], out, Origin::Exact);
+                let n = g.push(Block::Delta { net: net.clone(), cfg: m.gdn.clone(), state: layer_state[li], had: None }, &[inp], out, Origin::Exact);
+                g.tag(n, Tag::new(format!("linear_attn_out-{li}")));
             }
             _ => unreachable!("a qwen4exp layer has exactly one token mixer"),
         }
-        g.push(Block::HcCombine { streams }, &[res, out, mix], res, Origin::Exact);
+        let n = g.push(Block::HcCombine { streams }, &[res, out, mix], res, Origin::Exact);
+        g.tag(n, Tag::new(format!("hc_combine-{li}")).groups(streams));
         g.push(Block::HcMix(l.hc_ffn.clone()), &[res], mix, Origin::Exact);
-        g.push(Block::Narrow { start: 0, len: e }, &[mix], inp, Origin::Exact);
+        let n = g.push(Block::Narrow { start: 0, len: e }, &[mix], inp, Origin::Exact);
+        g.tag(n, Tag::new(format!("hc_mixed-{li}")).occ(1));
         g.push(
             Block::Routed(RoutedFfn {
                 router: l.router.clone(),
@@ -500,11 +514,15 @@ pub fn qwen4exp(m: &crate::models::qwen4exp::LoadedQwen4exp) -> Graph {
             out,
             Origin::Exact,
         );
-        g.push(Block::HcCombine { streams }, &[res, out, mix], res, Origin::Exact);
+        let n = g.nodes.len() - 1;
+        g.tag(n, Tag::new(format!("ffn_out-{li}")));
+        let n = g.push(Block::HcCombine { streams }, &[res, out, mix], res, Origin::Exact);
+        g.tag(n, Tag::new(format!("l_last-{li}")).groups(streams));
     }
     // Every op after the last block is per token: only the head's rows.
     g.push(Block::LogitSpan, &[res], res, Origin::Exact);
-    g.push(Block::HcMix(m.model.output_hc.clone()), &[res], inp, Origin::Exact);
+    let n = g.push(Block::HcMix(m.model.output_hc.clone()), &[res], inp, Origin::Exact);
+    g.tag(n, Tag::new("result_norm"));
     g.push(Block::Head(Head::Linear(m.model.lm_head.clone())), &[inp], inp, Origin::Exact);
     g.finalize().expect("the qwen4exp graph is well-formed");
     g

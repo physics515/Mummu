@@ -333,6 +333,37 @@ pub enum StateKind {
     Memory,
 }
 
+/// A diagnostic name on a node's output: what the graph trace prints and
+/// what teacher forcing replaces/compares (llama.cpp's tensor name and
+/// occurrence, so a dump lines up), see [`super::diag`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tag {
+    pub name: String,
+    pub occ: usize,
+    /// Groups the trace prints per row (residual streams).
+    pub groups: usize,
+    /// The PLE output of this layer, which llama.cpp does not name (the
+    /// teacher rebuilds it from its parts).
+    pub ple_out: Option<usize>,
+}
+
+impl Tag {
+    #[must_use]
+    pub fn new(name: impl Into<String>) -> Self {
+        Self { name: name.into(), occ: 0, groups: 1, ple_out: None }
+    }
+    #[must_use]
+    pub const fn occ(mut self, occ: usize) -> Self {
+        self.occ = occ;
+        self
+    }
+    #[must_use]
+    pub const fn groups(mut self, groups: usize) -> Self {
+        self.groups = groups;
+        self
+    }
+}
+
 /// One graph node.
 pub struct Node {
     pub block: Block,
@@ -345,6 +376,8 @@ pub struct Node {
     /// device. Inputs move here when they live elsewhere — a model split
     /// across devices crosses once per change of placement.
     pub device: Option<burn::tensor::Device>,
+    /// Diagnostic name of the output (trace / teacher forcing).
+    pub tag: Option<Tag>,
 }
 
 /// What a graph consumes and produces.
@@ -412,6 +445,7 @@ impl Graph {
             output,
             origin,
             device: None,
+            tag: None,
         });
         self.nodes.len() - 1
     }
@@ -453,6 +487,11 @@ impl Graph {
             }
         }
         Ok(())
+    }
+
+    /// Name node `i`'s output for the diagnostics.
+    pub fn tag(&mut self, i: usize, tag: Tag) {
+        self.nodes[i].tag = Some(tag);
     }
 
     /// One line per node — for logs and tests.

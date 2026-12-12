@@ -572,6 +572,10 @@ impl CausalLm for LoadedQwen3 {
     ) -> Tensor<2> {
         crate::onboard::run::forward_kv(self.onboarded(), new_ids, past, cache, device)
     }
+
+    fn forward_advance(&self, new_ids: &[u32], past: usize, cache: &mut Self::Cache, device: &Device) {
+        crate::onboard::run::advance_kv(self.onboarded(), new_ids, past, cache, device);
+    }
 }
 
 impl LoadedQwen3 {
