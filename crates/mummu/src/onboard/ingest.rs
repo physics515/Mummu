@@ -421,3 +421,91 @@ pub fn olmoe(m: &crate::models::olmoe::LoadedOlmoe) -> Graph {
     }
     .into_graph()
 }
+
+/// A qwen4exp checkpoint as a graph: hyper-connection streams (expand,
+/// mix, combine), the n-gram PLE block, the QSA indexer ahead of each
+/// attention node, gated attention / Gated `DeltaNet` mixers, and a routed
+/// `MoE` whose 512 experts and shared expert are one row of the model's
+/// pool. Shares `m`'s weights.
+///
+/// State indices: one per layer in layer order (what the model's own cache
+/// holds), then the PLE state.
+#[must_use]
+pub fn qwen4exp(m: &crate::models::qwen4exp::LoadedQwen4exp) -> Graph {
+    use super::ir::{PleNode, RoutedFfn};
+    let c = &m.config;
+    let (e, streams) = (c.hidden_size, c.hyper_connection_count);
+    let mut eos = vec![c.eos_token_id];
+    if c.ple_eos_token_id != c.eos_token_id {
+        eos.push(c.ple_eos_token_id);
+    }
+    let mut g = Graph::new(Modality::CausalLm, e, c.vocab_size, eos);
+    // Slots: the residual streams, the packed mix, the block input, its output.
+    let (res, mix, inp, out) = (0, 1, 2, 3);
+    let layer_state: Vec<usize> = (0..c.num_layers)
+        .map(|l| g.new_state(if c.is_attention(l) { StateKind::Kv } else { StateKind::Delta }))
+        .collect();
+    let ple_state = m.ple.as_ref().map(|_| g.new_state(StateKind::Ple));
+    let last_ple = m.model.layers.iter().rposition(|l| l.ple.is_some());
+
+    g.push(Block::Embed(m.model.embed_tokens.clone()), &[], inp, Origin::Exact);
+    g.push(Block::HcExpand { streams }, &[inp], res, Origin::Exact);
+    let shape = c.head_shape();
+    for (li, l) in m.model.layers.iter().enumerate() {
+        if let Some(block) = &l.ple {
+            let input = Arc::clone(m.ple.as_ref().expect("a PLE block implies a PLE store"));
+            let state = ple_state.expect("a PLE block implies a PLE store");
+            g.push(Block::Ple(PleNode { block: block.clone(), input, state, advance: last_ple == Some(li) }), &[res], res, Origin::Exact);
+        }
+        g.push(Block::HcMix(l.hc_attn.clone()), &[res], mix, Origin::Exact);
+        g.push(Block::Narrow { start: 0, len: e }, &[mix], inp, Origin::Exact);
+        match (&l.self_attn, &l.linear_attn) {
+            (Some(attn), None) => {
+                g.push(Block::Indexer { limit: c.dense_attention_limit() }, &[inp], inp, Origin::Exact);
+                g.push(
+                    Block::Attn {
+                        attn: attn.clone(),
+                        kind: AttnKind::Causal,
+                        shape,
+                        rope: Some(Rope { dim: c.rope_dim, theta: c.rope_theta }),
+                        output_gate: true,
+                        state: layer_state[li],
+                        had: None,
+                    },
+                    &[inp],
+                    out,
+                    Origin::Exact,
+                );
+            }
+            (None, Some(net)) => {
+                g.push(Block::Delta { net: net.clone(), cfg: m.gdn.clone(), state: layer_state[li], had: None }, &[inp], out, Origin::Exact);
+            }
+            _ => unreachable!("a qwen4exp layer has exactly one token mixer"),
+        }
+        g.push(Block::HcCombine { streams }, &[res, out, mix], res, Origin::Exact);
+        g.push(Block::HcMix(l.hc_ffn.clone()), &[res], mix, Origin::Exact);
+        g.push(Block::Narrow { start: 0, len: e }, &[mix], inp, Origin::Exact);
+        g.push(
+            Block::Routed(RoutedFfn {
+                router: l.router.clone(),
+                n_experts: c.expert_count,
+                top_k: c.expert_used_count,
+                route: crate::models::qwen4exp::experts::route_members,
+                pool: Arc::clone(&m.pool),
+                layer: li,
+                shared_gate: Some(l.shared_expert_gate.clone()),
+                next_router: m.model.layers.get(li + 1).map(|n| n.router.clone()),
+            }),
+            &[inp],
+            out,
+            Origin::Exact,
+        );
+        g.push(Block::HcCombine { streams }, &[res, out, mix], res, Origin::Exact);
+    }
+    // Every op after the last block is per token: only the head's rows.
+    g.push(Block::LogitSpan, &[res], res, Origin::Exact);
+    g.push(Block::HcMix(m.model.output_hc.clone()), &[res], inp, Origin::Exact);
+    g.push(Block::Head(Head::Linear(m.model.lm_head.clone())), &[inp], inp, Origin::Exact);
+    g.finalize().expect("the qwen4exp graph is well-formed");
+    g
+}

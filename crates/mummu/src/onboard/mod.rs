@@ -22,7 +22,7 @@ pub mod static_step;
 pub mod run;
 
 pub use ir::{AttnKind, Block, Graph, Head, Modality, Node, Origin, Slot, StateKind};
-pub use run::{GraphCache, NodeState};
+pub use run::{GraphCache, NodeState, PleState};
 
 use std::path::Path;
 

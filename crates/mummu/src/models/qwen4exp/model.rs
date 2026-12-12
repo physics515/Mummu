@@ -33,22 +33,26 @@ use std::path::Path;
 
 use burn::module::Param;
 use burn::nn::{Embedding, Linear};
-use burn::tensor::{Device, Int, Tensor, TensorData, activation};
+use burn::tensor::{Device, Tensor};
+#[cfg(test)]
+use burn::tensor::{Int, TensorData, activation};
 
 use super::Qwen4expConfig;
 use super::experts::{self, RoutedExperts};
 use super::hc::HyperConnection;
 use super::ple::{PLE_TABLE_TENSOR, PleBlock, PleConvState, PleHash, PleTable, PleWeights};
+#[cfg(test)]
 use super::teacher;
 use crate::gguf::GgufFile;
 use crate::import::ImportError;
 use crate::models::CausalLm;
 use crate::import::{device_tensor, linear_weight};
 use crate::nn::{
-    DeltaState, GatedDeltaNet, GatedDeltaNetConfig, GqaAttention, HybridCache, PositionTables,
-    linear2,
+    DeltaState, GatedDeltaNet, GatedDeltaNetConfig, GqaAttention, HybridCache,
 };
-use crate::nn::{SwiGluMlp, causal_mask, rope_tables};
+use crate::nn::SwiGluMlp;
+#[cfg(test)]
+use crate::nn::{PositionTables, causal_mask, linear2, rope_tables};
 use crate::quant::QuantPolicy;
 
 // ---- Trace (parity debugging) ------------------------------------------------
@@ -57,6 +61,7 @@ use crate::quant::QuantPolicy;
 /// `llama-eval-callback` prints (whole-tensor sum, last-token first/last 3
 /// values per stream), so a parity failure can be walked to the FIRST op
 /// that diverges instead of guessed at. One env read per process.
+#[cfg(test)]
 pub(super) fn trace_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -69,6 +74,7 @@ pub(super) fn trace_enabled() -> bool {
 /// last token's `W / groups`-wide slices (stream-major for HC tensors) as
 /// the first and last three values at 4 decimals — the reference summary's
 /// format. Call only under [`trace_enabled`] (it reads the tensor back).
+#[cfg(test)]
 pub(super) fn trace3(name: &str, x: &Tensor<3>, groups: usize) {
     let [batch, tokens, width] = x.dims();
     let vals = x
@@ -420,7 +426,6 @@ pub struct PleInput {
 }
 
 /// A loaded qwen4exp: trunk, config, and the on-demand stores.
-#[derive(Debug)]
 pub struct LoadedQwen4exp {
     pub model: Qwen4exp,
     pub config: Qwen4expConfig,
@@ -431,7 +436,23 @@ pub struct LoadedQwen4exp {
     /// placement, one execution path with every other MoE).
     pub pool: std::sync::Arc<crate::nn::ExpertPool>,
     /// `None` only for a header without PLE.
-    pub ple: Option<PleInput>,
+    pub ple: Option<std::sync::Arc<PleInput>>,
+    /// The onboarded graph (built on first use; shares these weights) —
+    /// the path every forward runs.
+    pub graph: std::sync::OnceLock<crate::onboard::Graph>,
+}
+
+impl std::fmt::Debug for LoadedQwen4exp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadedQwen4exp").field("config", &self.config).finish_non_exhaustive()
+    }
+}
+
+impl LoadedQwen4exp {
+    /// The model as an onboarded graph.
+    pub fn onboarded(&self) -> &crate::onboard::Graph {
+        self.graph.get_or_init(|| crate::onboard::ingest::qwen4exp(self))
+    }
 }
 
 /// Per-generation state: one KV cache or `DeltaNet` state per layer, the PLE
@@ -628,14 +649,16 @@ fn assemble(
         ));
     }
     let experts = std::sync::Arc::new(experts);
-    let pool = std::sync::Arc::new(experts::expert_pool(&experts));
+    let shared: Vec<SwiGluMlp> = model.layers.iter().map(|l| l.shared.clone()).collect();
+    let pool = std::sync::Arc::new(experts::expert_pool(&experts, &shared));
     Ok(LoadedQwen4exp {
         model,
         config: cfg.clone(),
         gdn: cfg.gdn(),
         experts,
         pool,
-        ple,
+        ple: ple.map(std::sync::Arc::new),
+        graph: std::sync::OnceLock::new(),
     })
 }
 
@@ -779,7 +802,7 @@ impl LoadedQwen4exp {
                 &empty
             } else {
                 hits.get_or_init(|| {
-                    let key = format!("hot-{hot_id}-{}", crate::persist::cpu_fingerprint());
+                    let key = format!("hot2-{hot_id}-{}", crate::persist::cpu_fingerprint());
                     let fresh = hot_pool.take_hits();
                     if fresh.iter().any(|x| *x > 0) {
                         if let Ok(j) = serde_json::to_string(&fresh) {
@@ -793,12 +816,20 @@ impl LoadedQwen4exp {
                     }
                 })
             };
+            // The row's last unit is the shared expert (resident, not a bank).
+            let banked = store.n_experts();
             let promote = |l: usize, e: usize| -> Option<std::sync::Arc<dyn crate::nn::ExpertExec>> {
+                if e >= banked {
+                    return None;
+                }
                 experts::HotExpert::load(&store, l, e)
                     .ok()
                     .map(|x| std::sync::Arc::new(x) as std::sync::Arc<dyn crate::nn::ExpertExec>)
             };
             let demote = |l: usize, e: usize| -> Option<std::sync::Arc<dyn crate::nn::ExpertExec>> {
+                if e >= banked {
+                    return None;
+                }
                 Some(std::sync::Arc::new(experts::BankExpert {
                     store: std::sync::Arc::clone(&store),
                     layer: l,
@@ -851,6 +882,9 @@ fn slow_cores_pool() -> Option<std::sync::Arc<rayon::ThreadPool>> {
         .flatten()
 }
 
+/// The hand-written forward the graph replaced — the parity reference
+/// (and the home of the teacher-forced / trace diagnostics).
+#[cfg(test)]
 impl LoadedQwen4exp {
     /// The `MoE` block over the HC-mixed `m [b, t, E]`: routed top-k experts
     /// (host, from the banks) plus the sigmoid-gated shared expert.
@@ -939,6 +973,9 @@ impl LoadedQwen4exp {
         routed.add(shared)
     }
 
+}
+
+impl LoadedQwen4exp {
     /// The argument contract of one forward call, checked before any work.
     fn check_forward_args(&self, t: usize, past: usize, cache: &Qwen4expCache) {
         let cfg = &self.config;
@@ -965,6 +1002,48 @@ impl LoadedQwen4exp {
         }
     }
 
+    /// One forward through the graph over `cache` (its per-layer states,
+    /// PLE history and position moved in and back out).
+    fn forward_graph(&self, ids: &[u32], past: usize, cache: &mut Qwen4expCache, device: &Device, need_logits: bool) -> Option<Tensor<2>> {
+        use crate::onboard::{NodeState, PleState};
+        self.check_forward_args(ids.len(), past, cache);
+        let g = self.onboarded();
+        let mut states: Vec<NodeState> = cache
+            .layers
+            .drain(..)
+            .map(|l| match l {
+                HybridCache::Attn(kv) => NodeState::Kv(kv),
+                HybridCache::Delta(d) => NodeState::Delta(d),
+            })
+            .collect();
+        if g.state.len() > states.len() {
+            states.push(NodeState::Ple(PleState { conv: cache.ple_conv.take(), history: std::mem::take(&mut cache.ple_history) }));
+        }
+        let mut gc = crate::onboard::GraphCache { states };
+        let out = if need_logits {
+            Some(g.forward(ids, past, &mut gc, device))
+        } else {
+            g.forward_advance(ids, past, &mut gc, device);
+            None
+        };
+        for s in gc.states {
+            match s {
+                NodeState::Kv(kv) => cache.layers.push(HybridCache::Attn(kv)),
+                NodeState::Delta(d) => cache.layers.push(HybridCache::Delta(d)),
+                NodeState::Ple(p) => {
+                    cache.ple_conv = p.conv;
+                    cache.ple_history = p.history;
+                }
+                NodeState::Conv(_) => unreachable!("qwen4exp has no short-conv state"),
+            }
+        }
+        cache.position += ids.len();
+        out
+    }
+}
+
+#[cfg(test)]
+impl LoadedQwen4exp {
     /// The token embeddings of `ids`, replicated into the `H` residual
     /// streams: `[1, t, H·E]`, stream-major.
     fn embed_streams(&self, ids: &[u32], device: &Device) -> Tensor<3> {
@@ -1142,8 +1221,8 @@ impl LoadedQwen4exp {
         logits
     }
 
-    /// The shared body of `forward` / `forward_advance`.
-    fn forward_impl(
+    /// The reference forward (see the impl's docs).
+    pub(crate) fn forward_reference(
         &self,
         ids: &[u32],
         past: usize,
@@ -1214,8 +1293,8 @@ impl CausalLm for LoadedQwen4exp {
         cache: &mut Qwen4expCache,
         device: &Device,
     ) -> Tensor<2> {
-        self.forward_impl(new_ids, past, cache, device, true)
-            .expect("forward_impl returns logits when asked")
+        self.forward_graph(new_ids, past, cache, device, true)
+            .expect("forward_graph returns logits when asked")
     }
 
     fn forward_advance(
@@ -1225,7 +1304,7 @@ impl CausalLm for LoadedQwen4exp {
         cache: &mut Qwen4expCache,
         device: &Device,
     ) {
-        let _ = self.forward_impl(new_ids, past, cache, device, false);
+        let _ = self.forward_graph(new_ids, past, cache, device, false);
     }
 
     /// The tokenizer EOS (248046, `<|im_end|>`) and the PLE reset token
@@ -1239,6 +1318,52 @@ impl CausalLm for LoadedQwen4exp {
 mod tests {
     use super::super::experts::{ExpertBank, LayerExperts};
     use super::*;
+
+    /// Real checkpoint (`MUMMU_QWEN4EXP_DIR`, first `*-00001-of-*.gguf`
+    /// shard): hand-written forward vs graph, prefill + 8 greedy steps.
+    #[test]
+    #[ignore = "needs MUMMU_QWEN4EXP_DIR"]
+    fn real_graph_parity() {
+        let dir = std::path::PathBuf::from(std::env::var_os("MUMMU_QWEN4EXP_DIR").expect("MUMMU_QWEN4EXP_DIR"));
+        let first = std::fs::read_dir(&dir)
+            .expect("dir")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| p.to_string_lossy().contains("-00001-of-") && p.extension().is_some_and(|x| x == "gguf"))
+            .expect("a first shard");
+        let device = crate::backend::cpu_device();
+        let m = load_from_gguf(&first, &device).expect("load");
+        let (mut a, mut b) = (m.new_cache(), m.new_cache());
+        let prompt: Vec<u32> = vec![248045, 846, 198, 3710, 369, 279, 6722, 315, 9625, 30, 248046, 198, 248045, 74455, 198];
+        crate::onboard::tests::real_parity(
+            "qwen4exp real",
+            &prompt,
+            8,
+            |i, p| m.forward_reference(i, p, &mut a, &device, true).unwrap(),
+            |i, p| m.forward(i, p, &mut b, &device),
+        );
+    }
+
+    /// The graph forward (routed + shared experts in one pool, HC / PLE /
+    /// indexer nodes) is bit-identical to the hand-written one: prefill,
+    /// chunked prefill across the PLE reset token, and decode.
+    #[test]
+    fn graph_forward_matches_reference() {
+        let m = toy_model();
+        let device = crate::backend::cpu_device();
+        let (mut a, mut b) = (m.new_cache(), m.new_cache());
+        let v = |t: Tensor<2>| t.into_data().convert::<f32>().try_to_vec::<f32>().unwrap();
+        let ra = v(m.forward_reference(&IDS[..5], 0, &mut a, &device, true).unwrap());
+        let rb = v(m.forward(&IDS[..5], 0, &mut b, &device));
+        assert_eq!(ra, rb, "prefill");
+        let ra = v(m.forward_reference(&IDS[5..8], 5, &mut a, &device, true).unwrap());
+        let rb = v(m.forward(&IDS[5..8], 5, &mut b, &device));
+        assert_eq!(ra, rb, "chunk");
+        for (i, &t) in IDS.iter().enumerate().skip(8) {
+            let ra = v(m.forward_reference(&[t], i, &mut a, &device, true).unwrap());
+            let rb = v(m.forward(&[t], i, &mut b, &device));
+            assert_eq!(ra, rb, "decode {i}");
+        }
+    }
 
     /// Speculative decoding through the shared driver equals plain greedy
     /// (PLE conv + hash history: snapshot rollback).

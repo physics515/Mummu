@@ -14,6 +14,15 @@ pub enum NodeState {
     Kv(LayerKv),
     Delta(DeltaState),
     Conv(ConvState),
+    Ple(PleState),
+}
+
+/// A PLE node's state: the conv history (made on first use) and the last
+/// `ngram - 1` token ids the hash reads.
+#[derive(Clone, Default)]
+pub struct PleState {
+    pub conv: Option<crate::models::qwen4exp::ple::PleConvState>,
+    pub history: Vec<u32>,
 }
 
 impl NodeState {
@@ -22,6 +31,7 @@ impl NodeState {
             StateKind::Kv => Self::Kv(None),
             StateKind::Delta => Self::Delta(DeltaState::empty()),
             StateKind::Conv => Self::Conv(None),
+            StateKind::Ple => Self::Ple(PleState::default()),
         }
     }
 }
@@ -55,6 +65,7 @@ impl SpecCache for GraphCache {
                 .map(|s| match s {
                     NodeState::Kv(kv) => NodeState::Kv(kv.clone()),
                     NodeState::Conv(c) => NodeState::Conv(c.clone()),
+                    NodeState::Ple(p) => NodeState::Ple(p.clone()),
                     NodeState::Delta(d) => NodeState::Delta(DeltaState {
                         conv: d.conv.clone(),
                         state: d.state.clone(),
@@ -304,6 +315,57 @@ impl Graph {
                     });
                     ffn.forward_next(arg(0), *top_k, *norm_topk_prob, pool.as_ref().map(|(p, l)| (&**p, *l)), next)
                 }
+                Block::HcExpand { streams } => {
+                    let x = crate::nn::refarith::perturb_embedding(arg(0));
+                    let [b, t, e] = x.dims();
+                    x.reshape([b, t, 1, e]).repeat_dim(2, *streams).reshape([b, t, streams * e])
+                }
+                Block::HcMix(hc) => match hc.mix(arg(0)) {
+                    (mixed, Some(inject)) => Tensor::cat(vec![mixed, inject], 2),
+                    (mixed, None) => mixed,
+                },
+                Block::HcCombine { streams } => {
+                    let (res, out, mix) = (arg(0), arg(1), arg(2));
+                    let w = mix.dims()[2];
+                    let inject = mix.narrow(2, w - streams, *streams);
+                    crate::models::qwen4exp::hc::hc_combine(res, out, inject, *streams)
+                }
+                Block::Narrow { start, len } => arg(0).narrow(2, *start, *len),
+                Block::LogitSpan => {
+                    let x = arg(0);
+                    let (start, n) = crate::models::logit_span(x.dims()[1]);
+                    x.narrow(1, start, n)
+                }
+                Block::Ple(p) => match cx {
+                    Exec::Dynamic { ids, cache, .. } => {
+                        let NodeState::Ple(st) = &mut cache.states[p.state] else { unreachable!("checked by finalize") };
+                        let emb = p
+                            .input
+                            .table
+                            .embed_tensor(&p.input.hash, &st.history, ids, nd)
+                            .unwrap_or_else(|err| panic!("PLE rows: {err}"));
+                        let conv = st.conv.get_or_insert_with(|| p.block.new_state(1));
+                        let y = p.block.forward(arg(0), emb, conv);
+                        if p.advance {
+                            p.input.hash.advance_history(&mut st.history, ids);
+                        }
+                        y
+                    }
+                    Exec::Static { .. } => unreachable!("static_ok refuses PLE state"),
+                },
+                Block::Indexer { limit } => {
+                    if let (Some(limit), Exec::Dynamic { ids, past, .. }) = (limit, &*cx) {
+                        assert!(
+                            *past + ids.len() <= *limit,
+                            "indexer: {past}+{} tokens exceed {limit}, the longest context where \
+                             dense attention equals the model's sparse (QSA) attention; the QSA indexer's \
+                             scorer is not implemented, so this would compute a different model",
+                            ids.len()
+                        );
+                    }
+                    arg(0)
+                }
+                Block::Routed(r) => routed(r, arg(0)),
                 Block::Add => arg(0).add(arg(1)),
                 Block::Mul => arg(0).mul(arg(1)),
                 Block::Head(head) => {
@@ -419,6 +481,38 @@ impl CausalLm for Graph {
     fn is_eos(&self, id: u32) -> bool {
         self.eos.contains(&id)
     }
+}
+
+/// A [`Block::Routed`] over `x [b, t, E]`: the router's top-k experts on
+/// the host plus the gated shared expert (the pool row's whole weights).
+fn routed(r: &super::ir::RoutedFfn, x: Tensor<3>) -> Tensor<3> {
+    let [b, t, e] = x.dims();
+    let device = x.device();
+    let host = |x: Tensor<2>| -> Vec<f32> { x.into_data().convert::<f32>().try_into_vec::<f32>().expect("activation readback") };
+    let xt = x.reshape([b * t, e]);
+    let logits = host(xt.clone().matmul(r.router.weight.val()));
+    let k = r.pool.top_k(r.top_k);
+    let xs = host(xt.clone());
+    if r.pool.prefetching()
+        && let Some(next) = &r.next_router
+    {
+        // Lookahead: the next router on this mixed state predicts its experts.
+        let scores: Vec<f32> = burn::tensor::activation::softmax(xt.clone().matmul(next.weight.val()), 1)
+            .sum_dim(0)
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec::<f32>()
+            .unwrap_or_default();
+        r.pool.predict_and_stage(r.layer + 1, &scores, k, r.pool.prefetch_budget(), &device);
+    }
+    let members = (r.route)(&logits, b * t, r.n_experts, k).unwrap_or_else(|err| panic!("layer {} routed experts: {err}", r.layer));
+    r.pool.score_ran(r.layer, &|x| members.get(x).is_some_and(|m| !m.is_empty()));
+    let routed = r.pool.run_routed_host(r.layer, &xs, b * t, e, &members);
+    let routed = Tensor::<3>::from_data(TensorData::new(routed, [b, t, e]), (&device, crate::backend::float_dtype(&device)));
+    let Some(gate) = &r.shared_gate else { return routed };
+    let shared = r.pool.run_dense(r.layer, xt.clone(), None).expect("the shared expert is the row's whole weights");
+    let sgate = burn::tensor::activation::sigmoid(xt.matmul(gate.val().reshape([e, 1])));
+    routed.add(shared.mul(sgate).reshape([b, t, e]))
 }
 
 /// [`CausalLm::forward`] of `g` over a plain per-layer KV cache (a decoder

@@ -121,6 +121,41 @@ pub enum Dir {
     Bi,
 }
 
+/// Expert routing of a [`RoutedFfn`]: router logits `[n, n_experts]`
+/// (host, row-major), `n`, `n_experts`, `k` → per expert its `(row, weight)`
+/// list (the pool's `run_routed_host` members).
+pub type RouteFn = fn(&[f32], usize, usize, usize) -> Result<Vec<Vec<(usize, f32)>>, String>;
+
+/// A routed mixture whose experts — routed AND shared — are one row of the
+/// shared [`ExpertPool`]: the routed ones run on the host over the router's
+/// top-k, the shared one is the row's whole weights (keep-all, fused),
+/// scaled per token by `sigmoid(x · shared_gate)`.
+pub struct RoutedFfn {
+    /// `hidden → n_experts`, a plain f32 matmul (never activation-quantized).
+    pub router: Linear,
+    pub n_experts: usize,
+    /// The model's own top-k (the pool's knob may cap it).
+    pub top_k: usize,
+    pub route: RouteFn,
+    pub pool: Arc<ExpertPool>,
+    pub layer: usize,
+    /// The shared expert's per-token gate vector `[hidden]`; the shared
+    /// expert itself is `pool`'s whole weights of `layer`.
+    pub shared_gate: Option<burn::module::Param<burn::tensor::Tensor<1>>>,
+    /// The next routed layer's router: the pool's lookahead prefetch.
+    pub next_router: Option<Linear>,
+}
+
+/// An n-gram per-layer embedding (PLE) block: hashed rows of an on-demand
+/// table, mixed into the residual streams through a dilated causal conv.
+pub struct PleNode {
+    pub block: crate::models::qwen4exp::ple::PleBlock,
+    pub input: Arc<crate::models::qwen4exp::model::PleInput>,
+    pub state: usize,
+    /// The last PLE node of the graph: it advances the hash history.
+    pub advance: bool,
+}
+
 /// One canonical block.
 pub enum Block {
     /// Token ids → `[1, t, hidden]` (the graph's input).
@@ -175,6 +210,32 @@ pub enum Block {
     /// The lm head over the last (or every, under `logit_rows`) position:
     /// the graph's output, `[rows, vocab]`.
     Head(Head),
+    /// Hyper-connection stream expansion: `[b, t, E]` → `H` identical
+    /// stream-major copies `[b, t, H·E]` (the residual's start).
+    HcExpand { streams: usize },
+    /// Hyper-connection mix: residual streams `[b, t, H·E]` → the block
+    /// input `[b, t, E]`, with the raw inject logits `[b, t, H]` appended
+    /// on the last axis when the mixer has them (`[b, t, E + H]`; read the
+    /// halves with [`Block::Narrow`] / [`Block::HcCombine`]).
+    HcMix(crate::models::qwen4exp::hc::HyperConnection),
+    /// Hyper-connection combine: inputs `(res, block_out, mix)` →
+    /// `res[s] + block_out · 2·sigmoid(inject[s] / H)`, `inject` the last
+    /// `H` columns of `mix`.
+    HcCombine { streams: usize },
+    /// Columns `start..start + len` of the last axis.
+    Narrow { start: usize, len: usize },
+    /// The positions the head reads ([`crate::models::logit_span`]): every
+    /// op after it is per token, so only those rows are computed.
+    LogitSpan,
+    /// The per-layer n-gram embedding.
+    Ple(PleNode),
+    /// The sparse-attention (QSA) indexer ahead of an attention node: picks
+    /// the `top_k` keys each query attends to. With `past + t <= limit` the
+    /// pick is every key — dense attention, exactly — so the node passes its
+    /// input through; past the bound it refuses (the scorer is not built).
+    Indexer { limit: Option<usize> },
+    /// A routed mixture plus shared expert over the shared pool.
+    Routed(RoutedFfn),
     /// Pending: the shared `Conv1d` (shifted GEMM) — `nn::conv` on
     /// `claude/onboard-conv`.
     Conv1d(ConvSpec),
@@ -211,6 +272,14 @@ impl Block {
             Self::Add => "add",
             Self::Mul => "mul",
             Self::Head(_) => "head",
+            Self::HcExpand { .. } => "hc_expand",
+            Self::HcMix(_) => "hc_mix",
+            Self::HcCombine { .. } => "hc_combine",
+            Self::Narrow { .. } => "narrow",
+            Self::LogitSpan => "logit_span",
+            Self::Ple(_) => "ple",
+            Self::Indexer { .. } => "indexer",
+            Self::Routed(_) => "routed_moe",
             Self::Conv1d(_) => "conv1d",
             Self::ConvT1d(_) => "conv_t1d",
             Self::Lstm { .. } => "lstm",
@@ -224,6 +293,7 @@ impl Block {
             Self::Attn { kind: AttnKind::Causal, state, .. } => Some((*state, StateKind::Kv)),
             Self::Delta { state, .. } => Some((*state, StateKind::Delta)),
             Self::ShortConv { state, .. } => Some((*state, StateKind::Conv)),
+            Self::Ple(p) => Some((p.state, StateKind::Ple)),
             _ => None,
         }
     }
@@ -235,6 +305,8 @@ pub enum StateKind {
     Kv,
     Delta,
     Conv,
+    /// PLE conv history + n-gram hash window.
+    Ple,
 }
 
 /// One graph node.

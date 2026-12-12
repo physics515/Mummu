@@ -232,3 +232,26 @@ pub fn partition(g: &mut Graph, id: &str, want: usize) {
         g.nodes[ni].block = Block::Ffn(PartFfn { pool: Arc::clone(&pool), layer: l, remote });
     }
 }
+
+/// A routed pool (`slots`, `[layer][expert]`) with each layer's shared
+/// expert (`shared[layer]`) joined as one more unit of the same row: an
+/// all-neuron view whose whole weights run fused at keep-all
+/// ([`ExpertPool::run_dense`]) — routed and shared experts in one pool.
+#[must_use]
+pub fn with_shared(slots: Vec<Vec<Arc<dyn ExpertExec>>>, shared: &[SwiGluMlp]) -> ExpertPool {
+    assert_eq!(slots.len(), shared.len(), "one shared expert per routed layer");
+    let wholes: Vec<ExpertWeights> = shared.iter().map(whole_of).collect();
+    let slots = slots
+        .into_iter()
+        .zip(&wholes)
+        .map(|(mut row, w)| {
+            row.push(Arc::new(ClusterView::new(w, &(0..w.gate.val().dims()[1]).collect::<Vec<_>>())) as Arc<dyn ExpertExec>);
+            row
+        })
+        .collect();
+    let pool = ExpertPool::new(slots);
+    for (l, w) in wholes.into_iter().enumerate() {
+        pool.set_whole(l, w);
+    }
+    pool
+}

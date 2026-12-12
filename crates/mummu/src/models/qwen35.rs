@@ -1627,7 +1627,7 @@ fn hybrid_back(n: crate::onboard::NodeState) -> Qwen35Kv {
     match n {
         crate::onboard::NodeState::Kv(kv) => Qwen35Kv::Attn(kv),
         crate::onboard::NodeState::Delta(d) => Qwen35Kv::Delta(d),
-        crate::onboard::NodeState::Conv(_) => unreachable!("qwen35 has no conv layers"),
+        crate::onboard::NodeState::Conv(_) | crate::onboard::NodeState::Ple(_) => unreachable!("qwen35 has no conv layers"),
     }
 }
 

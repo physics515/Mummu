@@ -151,12 +151,12 @@ impl Graph {
             && self.state.iter().all(|k| match k {
                 StateKind::Kv => true,
                 StateKind::Delta => !host_delta,
-                StateKind::Conv => false,
+                StateKind::Conv | StateKind::Ple => false,
             })
             && self.nodes.iter().all(|n| n.device.as_ref().is_none_or(|d| d == device))
             && self.nodes.iter().all(|n| match &n.block {
                 Block::Embed(e) => e.weight.val().device() == *device,
-                Block::Moe { .. } => false,
+                Block::Moe { .. } | Block::Routed(_) => false,
                 // Keep-all runs the whole layer as tensors (capturable); a
                 // lossy keep-fraction routes on the host.
                 Block::Ffn(p) => p.pool.keep_fraction() >= 1.0 && p.pool.has_whole(p.layer) && p.remote.is_none(),
@@ -212,7 +212,7 @@ impl Graph {
                         state: Tensor::<4>::zeros([slots, h, kk, v], (device, dtype)),
                     });
                 }
-                StateKind::Conv => unreachable!("static_ok refuses conv state"),
+                StateKind::Conv | StateKind::Ple => unreachable!("static_ok refuses conv and PLE state"),
             }
         }
         GraphStatic { kv, delta, index, shape: (slots, max_ctx) }
