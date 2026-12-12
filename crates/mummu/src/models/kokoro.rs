@@ -36,9 +36,7 @@ use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::path::Path;
 
-use burn::tensor::module::{conv_transpose1d, conv1d};
 use crate::flex::conv_i8::Moments;
-use burn::tensor::ops::{ConvOptions, ConvTransposeOptions};
 use burn::nn::{LayerNorm, Linear};
 use burn::tensor::{Device, Int, Tensor, TensorData, activation};
 
@@ -169,12 +167,7 @@ impl Weights {
                 "`{prefix}`: weight-norm shapes {gs:?} / {vs:?}"
             )));
         }
-        let per = v.len() / rows;
-        for (r, chunk) in v.chunks_mut(per).enumerate() {
-            let norm = chunk.iter().map(|x| x * x).sum::<f32>().sqrt();
-            let k = g[r] / norm;
-            chunk.iter_mut().for_each(|x| *x *= k);
-        }
+        crate::nn::conv::fold_weight_norm(&g, &mut v);
         Ok(self.up([vs[0], vs[1], vs[2]], v))
     }
 }
@@ -189,128 +182,49 @@ fn load_lin(w: &mut Weights, p: &str) -> Res<Linear> {
     Ok(linear_from(w.mat_t(&format!("{p}.weight"))?, bias))
 }
 
-struct Conv {
-    w: Tensor<3>,
-    b: Option<Tensor<1>>,
-    opt: ConvOptions<1>,
-    int8: Option<crate::flex::conv_i8::QConv1d>,
-    /// While calibrating: running per-input-channel `max |x|`.
-    calib: Option<std::sync::Mutex<Vec<f32>>>,
-    /// Calibrated per-input-channel `max |x|` (kept for export).
-    amax: Option<Vec<f32>>,
-}
+/// Kokoro's convs: the shared [`crate::nn::conv`] layers, loaded by prefix.
+type Conv = crate::nn::conv::Conv;
+type ConvT = crate::nn::conv::ConvT;
 
-impl Conv {
-    fn load(w: &mut Weights, p: &str, stride: usize, pad: usize, dil: usize) -> Res<Self> {
-        let b = format!("{p}.bias");
-        let bias = if w.has(&b) { Some(w.t1(&b)?) } else { None };
-        Ok(Self {
-            w: w.conv_w(p)?,
-            b: bias,
-            opt: ConvOptions::new([stride], [pad], [dil], 1),
-            int8: None,
-            calib: None,
-            amax: None,
-        })
-    }
-
+trait ConvLoad: Sized {
+    fn load(w: &mut Weights, p: &str, stride: usize, pad: usize, dil: usize) -> Res<Self>;
     fn same(w: &mut Weights, p: &str, k: usize, dil: usize) -> Res<Self> {
         Self::load(w, p, 1, (k * dil - dil) / 2, dil)
     }
-
-    /// Int8 host kernel for stride-1 convs; others keep their current path.
-    fn set_int8(&mut self, on: bool) -> Res<()> {
-        self.int8 = None;
-        if !on || self.opt.stride[0] != 1 {
-            return Ok(());
-        }
-        let [co, ci, k] = self.w.dims();
-        let w = readback(self.w.clone())?;
-        let b = self.b.clone().map(readback).transpose()?;
-        let (dil, pad) = (self.opt.dilation[0], self.opt.padding[0]);
-        if let Some(m) = self.calib.take() {
-            self.amax = Some(m.into_inner().expect("calib lock"));
-        }
-        self.int8 = Some(match self.amax.clone() {
-            Some(a) if a.iter().any(|v| *v > 0.0) => {
-                crate::flex::conv_i8::QConv1d::new_smoothed(
-                    &w,
-                    b.as_deref(),
-                    co,
-                    ci,
-                    k,
-                    dil,
-                    pad,
-                    &a,
-                    SMOOTH_ALPHA,
-                )
-            }
-            _ => crate::flex::conv_i8::QConv1d::new(&w, b.as_deref(), co, ci, k, dil, pad),
-        });
-        Ok(())
-    }
-
-    /// Start (or stop) recording input channel maxima for [`Self::set_int8`].
-    fn set_calib(&mut self, on: bool) {
-        self.calib = on.then(|| std::sync::Mutex::new(vec![0.0; self.w.dims()[1]]));
-    }
-
-    fn fwd(&self, x: Tensor<3>) -> Tensor<3> {
-        if let Some(m) = &self.calib {
-            let [_, ci, t] = x.dims();
-            let h = readback(x.clone()).expect("calib readback");
-            let mut m = m.lock().expect("calib lock");
-            for c in 0..ci {
-                for v in &h[c * t..(c + 1) * t] {
-                    m[c] = m[c].max(v.abs());
-                }
-            }
-        }
-        if let Some(q) = &self.int8 {
-            let device = x.device();
-            let [_, _, t] = x.dims();
-            let y = q.forward(&readback(x).expect("conv input readback"), t);
-            let n = q.out_len(t);
-            let co = y.len() / n;
-            return Tensor::<1>::from_data(
-                TensorData::new(y, [co * n]),
-                (&device, crate::backend::float_dtype(&device)),
-            )
-            .reshape([1, co, n]);
-        }
-        conv1d(x, self.w.clone(), self.b.clone(), self.opt.clone())
-    }
+    fn fwd(&self, x: Tensor<3>) -> Tensor<3>;
 }
 
-/// SmoothQuant migration strength.
-const SMOOTH_ALPHA: f32 = 0.5;
-
-struct ConvT {
-    w: Tensor<3>,
-    b: Option<Tensor<1>>,
-    opt: ConvTransposeOptions<1>,
-}
-
-impl ConvT {
-    fn load(
-        w: &mut Weights,
-        p: &str,
-        stride: usize,
-        pad: usize,
-        pad_out: usize,
-        groups: usize,
-    ) -> Res<Self> {
+impl ConvLoad for Conv {
+    fn load(w: &mut Weights, p: &str, stride: usize, pad: usize, dil: usize) -> Res<Self> {
         let b = format!("{p}.bias");
         let bias = if w.has(&b) { Some(w.t1(&b)?) } else { None };
-        Ok(Self {
-            w: w.conv_w(p)?,
-            b: bias,
-            opt: ConvTransposeOptions::new([stride], [pad], [pad_out], [1], groups),
-        })
+        let wt = w.conv_w(p)?;
+        let spec = crate::nn::conv::ConvSpec::new(wt.dims()[2])
+            .with_stride(stride)
+            .with_dilation(dil)
+            .with_pad(crate::nn::conv::Pad::Explicit(pad, pad));
+        Ok(Self::new(wt, bias, spec))
     }
 
     fn fwd(&self, x: Tensor<3>) -> Tensor<3> {
-        conv_transpose1d(x, self.w.clone(), self.b.clone(), self.opt.clone())
+        self.forward(x)
+    }
+}
+
+trait ConvTLoad: Sized {
+    fn load(w: &mut Weights, p: &str, stride: usize, pad: usize, pad_out: usize, groups: usize) -> Res<Self>;
+    fn fwd(&self, x: Tensor<3>) -> Tensor<3>;
+}
+
+impl ConvTLoad for ConvT {
+    fn load(w: &mut Weights, p: &str, stride: usize, pad: usize, pad_out: usize, groups: usize) -> Res<Self> {
+        let b = format!("{p}.bias");
+        let bias = if w.has(&b) { Some(w.t1(&b)?) } else { None };
+        Ok(Self::new(w.conv_w(p)?, bias, stride, pad, pad_out, groups))
+    }
+
+    fn fwd(&self, x: Tensor<3>) -> Tensor<3> {
+        self.forward(x)
     }
 }
 
@@ -659,7 +573,7 @@ impl AdaInResBlock1 {
 
     /// On the int8 host path once its convs are quantised.
     fn host(&self) -> bool {
-        self.convs1[0].int8.is_some()
+        self.convs1[0].int8().is_some()
     }
 
     fn convs_mut(&mut self) -> impl Iterator<Item = &mut Conv> {
@@ -680,8 +594,8 @@ impl AdaInResBlock1 {
         };
         for j in 0..3 {
             let (q1, q2) = (
-                self.convs1[j].int8.as_ref().expect("int8 conv"),
-                self.convs2[j].int8.as_ref().expect("int8 conv"),
+                self.convs1[j].int8().expect("int8 conv"),
+                self.convs2[j].int8().expect("int8 conv"),
             );
             let c = q1.ci();
             assert!(q2.co_padded() == c, "channels not a multiple of 8");
@@ -1039,17 +953,22 @@ impl Generator {
             (&device, crate::backend::float_dtype(&device)),
         )
         .reshape([1, 1, l + 2 * pad]);
-        let spec = conv1d(
+        let spec = crate::nn::conv::conv1d(
             src,
             self.stft_basis.clone(),
             None,
-            ConvOptions::new([HOP], [0], [1], 1),
+            &crate::nn::conv::ConvSpec::new(N_FFT).with_stride(HOP),
         );
         let fr = spec.dims()[2];
         let re = spec.clone().slice([0..1, 0..bins, 0..fr]);
         let im = spec.slice([0..1, bins..2 * bins, 0..fr]);
         let mag = (re.clone() * re.clone() + im.clone() * im.clone()).sqrt();
-        let har = Tensor::cat(vec![mag, im.atan2(re)], 1);
+        // atan2 is discontinuous at ±π: an imaginary part of ±rounding
+        // noise on a negative real flips the phase by 2π, and the vocoder
+        // reads raw phase. Pin that edge to +π (PyTorch's +0 convention).
+        let edge = im.clone().abs().lower_equal(mag.clone().mul_scalar(1e-4)).bool_and(re.clone().lower_elem(0.0));
+        let phase = im.atan2(re).mask_fill(edge, PI);
+        let har = Tensor::cat(vec![mag, phase], 1);
 
         for i in 0..2 {
             x = activation::leaky_relu(x, 0.1);
@@ -1088,12 +1007,7 @@ impl Generator {
         let mag = x.clone().slice([0..1, 0..bins, 0..fr]).exp();
         let ph = x.slice([0..1, bins..2 * bins, 0..fr]).sin();
         let ri = Tensor::cat(vec![mag.clone() * ph.clone().cos(), mag * ph.sin()], 1);
-        let ola = conv_transpose1d(
-            ri,
-            self.istft_basis.clone(),
-            None,
-            ConvTransposeOptions::new([HOP], [0], [0], [1], 1),
-        );
+        let ola = crate::nn::conv::ConvT::new(self.istft_basis.clone(), None, HOP, 0, 0, 1).forward(ri);
         // Window-square envelope, trim n_fft/2 each side → HOP * (frames - 1) samples.
         let full = (fr - 1) * HOP + N_FFT;
         let win = hann();
@@ -1225,27 +1139,6 @@ pub struct Kokoro {
     pool: Option<std::sync::Arc<rayon::ThreadPool>>,
     /// [`crate::auto::file_id`] of the weights.
     id: String,
-}
-
-impl crate::auto::QuantSite for Conv {
-    fn begin_calibration(&mut self) {
-        self.set_calib(true);
-    }
-
-    fn quantise(&mut self, amax: Option<Vec<f32>>) -> Result<(), String> {
-        if amax.is_some() {
-            self.amax = amax;
-        }
-        self.set_int8(true).map_err(|e| e.to_string())
-    }
-
-    fn calibration(&self) -> Option<Vec<f32>> {
-        self.amax.clone()
-    }
-
-    fn release(&mut self) {
-        self.int8 = None;
-    }
 }
 
 /// What the lines of `kokoro-sample-ids.txt` say, in order.
