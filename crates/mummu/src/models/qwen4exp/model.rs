@@ -1034,7 +1034,7 @@ impl LoadedQwen4exp {
                     cache.ple_conv = p.conv;
                     cache.ple_history = p.history;
                 }
-                NodeState::Conv(_) => unreachable!("qwen4exp has no short-conv state"),
+                NodeState::Conv(_) | NodeState::Memory(_) => unreachable!("qwen4exp has no short-conv or memory state"),
             }
         }
         cache.position += ids.len();

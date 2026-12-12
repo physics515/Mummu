@@ -15,6 +15,8 @@ pub enum NodeState {
     Delta(DeltaState),
     Conv(ConvState),
     Ple(PleState),
+    /// Cross-attention memory k/v `[b, nkv, s, hd]`.
+    Memory(Option<(Tensor<4>, Tensor<4>)>),
 }
 
 /// A PLE node's state: the conv history (made on first use) and the last
@@ -32,6 +34,7 @@ impl NodeState {
             StateKind::Delta => Self::Delta(DeltaState::empty()),
             StateKind::Conv => Self::Conv(None),
             StateKind::Ple => Self::Ple(PleState::default()),
+            StateKind::Memory => Self::Memory(None),
         }
     }
 }
@@ -43,7 +46,7 @@ pub struct GraphCache {
 
 impl SpecCache for GraphCache {
     fn can_truncate(&self) -> bool {
-        self.states.iter().all(|s| matches!(s, NodeState::Kv(_)))
+        self.states.iter().all(|s| matches!(s, NodeState::Kv(_) | NodeState::Memory(_)))
     }
 
     fn truncate_to(&mut self, len: usize) {
@@ -66,6 +69,7 @@ impl SpecCache for GraphCache {
                     NodeState::Kv(kv) => NodeState::Kv(kv.clone()),
                     NodeState::Conv(c) => NodeState::Conv(c.clone()),
                     NodeState::Ple(p) => NodeState::Ple(p.clone()),
+                    NodeState::Memory(m) => NodeState::Memory(m.clone()),
                     NodeState::Delta(d) => NodeState::Delta(DeltaState {
                         conv: d.conv.clone(),
                         state: d.state.clone(),
@@ -248,6 +252,11 @@ impl Graph {
                     if *inverse { c.inverse(x) } else { c.forward(x) }
                 }
                 Block::Attn { attn, kind, shape, rope, state, had, .. } => match (kind, &mut *cx) {
+                    (AttnKind::Causal, Exec::Dynamic { cache, pos, .. }) if rope.is_none() => {
+                        let mask = pos.mask.clone().map(|m| if nd == device { m } else { m.to_device(nd) });
+                        let NodeState::Kv(kv) = &mut cache.states[*state] else { unreachable!("checked by finalize") };
+                        attn.forward_unrotated(arg(0), *shape, mask.as_ref(), kv, None)
+                    }
                     (AttnKind::Causal, Exec::Dynamic { ids, past, cache, pos, .. }) => {
                         let r = rope.expect("causal attention carries its RoPE");
                         let (cos, sin) = pos.get(r.dim, r.theta, ids.len(), *past, device).clone();
@@ -271,6 +280,14 @@ impl Graph {
                         attn.forward_static(arg(0), *shape, step, st.kv_layer(*state))
                     }
                     (AttnKind::Bidirectional, _) => attn.forward_bidirectional(arg(0), *shape, None),
+                    (AttnKind::Full, _) => attn.forward_unrotated(arg(0), *shape, None, &mut None, None),
+                    (AttnKind::Cross { memory }, Exec::Dynamic { cache, .. }) => {
+                        let NodeState::Memory(Some(m)) = &cache.states[*memory] else {
+                            panic!("cross-attention before set_memory")
+                        };
+                        attn.forward_unrotated(arg(0), *shape, None, &mut None, Some(m))
+                    }
+                    (AttnKind::Cross { .. }, Exec::Static { .. }) => unreachable!("static_ok refuses memory state"),
                 },
                 Block::Delta { net, cfg, state, had } => match cx {
                     Exec::Dynamic { cache, .. } => {
@@ -314,6 +331,21 @@ impl Graph {
                         _ => None,
                     });
                     ffn.forward_next(arg(0), *top_k, *norm_topk_prob, pool.as_ref().map(|(p, l)| (&**p, *l)), next)
+                }
+                Block::Features => match cx {
+                    Exec::Dynamic { embeds, .. } => embeds.take().expect("a features graph runs on features"),
+                    Exec::Static { .. } => unreachable!("static_ok refuses feature graphs"),
+                },
+                Block::Conv(c) => c.forward(arg(0)),
+                Block::Transpose => arg(0).swap_dims(1, 2),
+                Block::PosSlice(table) => {
+                    let x = arg(0);
+                    let t = x.dims()[1];
+                    let past = match cx {
+                        Exec::Dynamic { past, .. } => *past,
+                        Exec::Static { .. } => unreachable!("static_ok refuses sliced positions"),
+                    };
+                    x + table.weight.val().slice([past..past + t]).unsqueeze_dim::<3>(0)
                 }
                 Block::HcExpand { streams } => {
                     let x = crate::nn::refarith::perturb_embedding(arg(0));
@@ -414,6 +446,26 @@ impl Graph {
         let ids = vec![0u32; x.dims()[1]];
         let until = if need_logits { Until::Logits } else { Until::Hidden };
         self.run_from(&ids, Some(x), past, cache, device, &until).ok()
+    }
+
+    /// A [`Modality::FeatureEncoder`] graph over `features`: its output.
+    pub fn encode(&self, features: Tensor<3>, device: &Device) -> Tensor<3> {
+        let ids = vec![0u32; features.dims()[1]];
+        let mut cache = self.fresh_cache();
+        match self.run_from(&ids, Some(features), 0, &mut cache, device, &Until::Hidden) {
+            Err(h) => h,
+            Ok(_) => unreachable!("an encoder has no head"),
+        }
+    }
+
+    /// Project `memory` (`[b, s, hidden]`, an encoder's output) into every
+    /// cross-attention node's state in `cache`.
+    pub fn set_memory(&self, cache: &mut GraphCache, memory: &Tensor<3>) {
+        for n in &self.nodes {
+            if let Block::Attn { attn, kind: AttnKind::Cross { memory: m }, shape, .. } = &n.block {
+                cache.states[*m] = NodeState::Memory(Some(attn.project_kv(memory.clone(), shape.num_kv_heads, shape.head_dim)));
+            }
+        }
     }
 
     pub fn hidden(&self, ids: &[u32], past: usize, cache: &mut GraphCache, device: &Device) -> Tensor<3> {

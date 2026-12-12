@@ -20,10 +20,14 @@ use burn::module::Module;
 use burn::nn::conv::{Conv1d, Conv1dConfig};
 use burn::nn::{Embedding, EmbeddingConfig, LayerNorm, LayerNormConfig, Linear, LinearConfig, PaddingConfig1d};
 use burn::store::{ModuleAdapter, PyTorchToBurnAdapter, SafetensorsStore};
-use burn::tensor::{Device, Tensor, TensorData, activation};
+use burn::tensor::{Device, Tensor, TensorData};
+#[cfg(test)]
+use burn::tensor::activation;
 
 use crate::import::{FloatCastAdapter, ImportError, load_checked, required_file};
-use crate::nn::{GqaAttention, GqaAttentionConfig, HeadShape, LayerKv, causal_mask, linear};
+use crate::nn::{GqaAttention, GqaAttentionConfig};
+#[cfg(test)]
+use crate::nn::{HeadShape, LayerKv, causal_mask, linear};
 
 /// Input sample rate.
 pub const SAMPLE_RATE: u32 = 16_000;
@@ -99,6 +103,9 @@ pub struct Whisper {
     tokenizer: tokenizers::Tokenizer,
     device: Device,
     mel_filters: Vec<f32>,
+    /// The onboarded encoder (features graph) and decoder (causal LM with
+    /// cross-attention nodes) — the path every transcript runs.
+    graphs: std::sync::OnceLock<(crate::onboard::Graph, crate::onboard::Graph)>,
 }
 
 fn attn(d: usize, heads: usize, device: &Device) -> GqaAttention {
@@ -197,25 +204,89 @@ impl Whisper {
         }
         load_checked(&mut net, &mut store, &weights)?;
         let mel_filters = mel_filters(config.num_mel_bins);
-        Ok(Self { net, config, tokenizer, device: device.clone(), mel_filters })
+        Ok(Self { net, config, tokenizer, device: device.clone(), mel_filters, graphs: std::sync::OnceLock::new() })
     }
 
+    #[cfg(test)]
     fn shape(&self, heads: usize) -> HeadShape {
         let hd = self.config.d_model / heads;
         HeadShape { num_heads: heads, num_kv_heads: heads, head_dim: hd }
+    }
+
+    /// `(encoder, decoder)` as onboarded graphs (built on first use; they
+    /// share these weights).
+    pub fn onboarded(&self) -> &(crate::onboard::Graph, crate::onboard::Graph) {
+        self.graphs.get_or_init(|| crate::onboard::ingest::whisper(self))
+    }
+
+    /// Log-mel features `[1, n_mels, frames]` of 16 kHz mono `pcm`.
+    fn mel(&self, pcm: &[f32]) -> Tensor<3> {
+        let n_mels = self.config.num_mel_bins;
+        let mel = log_mel(pcm, &self.mel_filters, n_mels);
+        Tensor::<1>::from_data(
+            TensorData::new(mel, [n_mels * N_FRAMES]),
+            (&self.device, crate::backend::float_dtype(&self.device)),
+        )
+        .reshape([1, n_mels, N_FRAMES])
     }
 
     /// Encoder output `[1, frames/2, d]` for 16 kHz mono `pcm` (≤ 30 s; the
     /// rest is cut).
     #[must_use]
     pub fn encode(&self, pcm: &[f32]) -> Tensor<3> {
-        let n_mels = self.config.num_mel_bins;
-        let mel = log_mel(pcm, &self.mel_filters, n_mels);
-        let x = Tensor::<1>::from_data(
-            TensorData::new(mel, [n_mels * N_FRAMES]),
-            (&self.device, crate::backend::float_dtype(&self.device)),
-        )
-        .reshape([1, n_mels, N_FRAMES]);
+        self.onboarded().0.encode(self.mel(pcm), &self.device)
+    }
+
+    /// The decoder prompt: start token plus the forced ids.
+    fn prompt(&self) -> Vec<u32> {
+        let c = &self.config;
+        let mut prompt = vec![c.decoder_start_token_id];
+        if let Some(forced) = &c.forced_decoder_ids {
+            let mut f = forced.clone();
+            f.sort_unstable();
+            for (pos, id) in f {
+                if pos == prompt.len() {
+                    prompt.push(id);
+                }
+            }
+        }
+        prompt
+    }
+
+    /// Greedy decode over the onboarded graphs, calling `step` with each
+    /// step's logits (before the pick).
+    fn decode_with(&self, pcm: &[f32], max_tokens: usize, mut step: impl FnMut(&[f32])) -> Vec<u32> {
+        use crate::models::CausalLm;
+        let (enc_g, dec_g) = self.onboarded();
+        let enc = enc_g.encode(self.mel(pcm), &self.device);
+        let c = &self.config;
+        let mut cache = dec_g.fresh_cache();
+        dec_g.set_memory(&mut cache, &enc);
+        let prompt = self.prompt();
+        let mut out: Vec<u32> = Vec::new();
+        let mut new = prompt.clone();
+        let mut past = 0usize;
+        let limit = max_tokens.min(c.max_target_positions.saturating_sub(prompt.len()));
+        while out.len() < limit {
+            let logits = f32s(dec_g.forward(&new, past, &mut cache, &self.device));
+            step(&logits);
+            past += new.len();
+            let id = pick(&logits, c, out.is_empty());
+            if id == c.eos_token_id {
+                break;
+            }
+            out.push(id);
+            new = vec![id];
+        }
+        out
+    }
+}
+
+/// The hand-written forward the graphs replaced — the parity reference.
+#[cfg(test)]
+impl Whisper {
+    fn encode_reference(&self, pcm: &[f32]) -> Tensor<3> {
+        let x = self.mel(pcm);
         let e = &self.net.encoder;
         let x = activation::gelu(e.conv1.forward(x));
         let x = activation::gelu(e.conv2.forward(x)).swap_dims(1, 2); // [1, T, d]
@@ -232,19 +303,8 @@ impl Whisper {
         e.layer_norm.forward(x)
     }
 
-    /// Greedy transcript of 16 kHz mono `pcm` (≤ 30 s).
-    ///
-    /// # Errors
-    /// Token decoding fails.
-    pub fn transcribe(&self, pcm: &[f32]) -> Result<String, String> {
-        let ids = self.transcribe_ids(pcm, 128);
-        self.tokenizer.decode(&ids, true).map(|s| s.trim().to_string()).map_err(|e| e.to_string())
-    }
-
-    /// Greedy token ids (no prompt, no EOS).
-    #[must_use]
-    pub fn transcribe_ids(&self, pcm: &[f32], max_tokens: usize) -> Vec<u32> {
-        let enc = self.encode(pcm);
+    fn decode_reference(&self, pcm: &[f32], max_tokens: usize, mut step: impl FnMut(&[f32])) -> Vec<u32> {
+        let enc = self.encode_reference(pcm);
         let c = &self.config;
         let shape = self.shape(c.decoder_attention_heads);
         let d = &self.net.decoder;
@@ -304,6 +364,7 @@ impl Whisper {
             let dm = x.dims()[2];
             let last = x.slice([0..1, t - 1..t, 0..dm]).reshape([1, dm]);
             let logits = f32s(last.matmul(head.clone()));
+            step(&logits);
             past += t;
             let id = pick(&logits, c, out.is_empty());
             if id == c.eos_token_id {
@@ -316,6 +377,24 @@ impl Whisper {
     }
 }
 
+impl Whisper {
+    /// Greedy transcript of 16 kHz mono `pcm` (≤ 30 s).
+    ///
+    /// # Errors
+    /// Token decoding fails.
+    pub fn transcribe(&self, pcm: &[f32]) -> Result<String, String> {
+        let ids = self.transcribe_ids(pcm, 128);
+        self.tokenizer.decode(&ids, true).map(|s| s.trim().to_string()).map_err(|e| e.to_string())
+    }
+
+    /// Greedy token ids (no prompt, no EOS).
+    #[must_use]
+    pub fn transcribe_ids(&self, pcm: &[f32], max_tokens: usize) -> Vec<u32> {
+        self.decode_with(pcm, max_tokens, |_| {})
+    }
+}
+
+#[cfg(test)]
 fn mlp(l: &Block, x: Tensor<3>) -> Tensor<3> {
     linear(&l.fc2, activation::gelu(linear(&l.fc1, l.final_layer_norm.forward(x))))
 }
@@ -496,6 +575,45 @@ mod tests {
     /// 24 kHz f32 clip at `MUMMU_WHISPER_CLIP` (its text in
     /// `MUMMU_WHISPER_CLIP_TEXT`, default: the Kokoro golden `s1` sentence);
     /// skips otherwise.
+    /// Graph vs hand-written forward on the real checkpoint (`whisper_dir`):
+    /// identical transcript, per-step logits within 1e-5 (the conv stem is
+    /// the shared shifted-GEMM conv, not burn's), encoder output close.
+    /// The clip is `MUMMU_WHISPER_CLIP` (24 kHz f32) when set, else a
+    /// synthetic vowel-like signal.
+    #[test]
+    fn graph_matches_reference() {
+        let Some(dir) = crate::eval::whisper_dir() else {
+            eprintln!("skipped: no whisper checkpoint");
+            return;
+        };
+        let pcm: Vec<f32> = match std::env::var_os("MUMMU_WHISPER_CLIP") {
+            Some(clip) => resample(
+                &std::fs::read(clip).expect("clip").chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect::<Vec<_>>(),
+                24_000,
+                SAMPLE_RATE,
+            ),
+            None => (0..3 * SAMPLE_RATE as usize)
+                .map(|i| {
+                    let t = i as f32 / SAMPLE_RATE as f32;
+                    let env = (t * 3.0 * std::f32::consts::PI).sin().abs();
+                    env * (0.3 * (2.0 * std::f32::consts::PI * 140.0 * t).sin() + 0.2 * (2.0 * std::f32::consts::PI * 700.0 * t).sin() + 0.1 * (2.0 * std::f32::consts::PI * 1200.0 * t).sin())
+                })
+                .collect(),
+        };
+        let w = Whisper::load(&dir, &crate::backend::cpu_device()).expect("load whisper");
+        let ea = f32s(w.encode_reference(&pcm));
+        let eb = f32s(w.encode(&pcm));
+        let enc_max = ea.iter().zip(&eb).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let (mut la, mut lb) = (Vec::new(), Vec::new());
+        let ia = w.decode_reference(&pcm, 64, |l| la.push(l.to_vec()));
+        let ib = w.decode_with(&pcm, 64, |l| lb.push(l.to_vec()));
+        let worst = la.iter().zip(&lb).flat_map(|(a, b)| a.iter().zip(b).map(|(x, y)| (x - y).abs())).fold(0f32, f32::max);
+        let text = w.tokenizer.decode(&ib, true).unwrap_or_default();
+        eprintln!("whisper graph: encoder max|Δ| {enc_max:.2e}, logits max|Δ| {worst:.2e} over {} steps, transcript {text:?}", la.len());
+        assert_eq!(ia, ib, "transcripts differ");
+        assert!(worst <= 1e-5 * la.iter().flatten().fold(1f32, |m, v| m.max(v.abs())), "logits drift {worst}");
+    }
+
     #[test]
     fn transcribes_a_kokoro_clip() {
         let (Some(dir), Some(clip)) = (crate::eval::whisper_dir(), std::env::var_os("MUMMU_WHISPER_CLIP")) else {

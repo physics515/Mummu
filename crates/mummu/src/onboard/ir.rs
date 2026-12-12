@@ -49,6 +49,12 @@ pub enum AttnKind {
     Causal,
     /// Full bidirectional, no cache, no `RoPE` (encoders).
     Bidirectional,
+    /// Full self-attention without `RoPE` through the unrotated path (an
+    /// encoder–decoder's encoder: no mask, no cache).
+    Full,
+    /// Cross-attention over a memory (encoder output) projected once into
+    /// state `memory` ([`Graph::set_memory`]); no `RoPE`, no mask.
+    Cross { memory: usize },
 }
 
 /// The dense→experts split of an FFN node (see [`super::moe`]).
@@ -210,6 +216,17 @@ pub enum Block {
     /// The lm head over the last (or every, under `logit_rows`) position:
     /// the graph's output, `[rows, vocab]`.
     Head(Head),
+    /// The graph's input features (`[b, c, t]` or `[b, t, d]`), given to
+    /// the run instead of token ids: an encoder's mel frames.
+    Features,
+    /// The shared 1-D conv ([`crate::nn::Conv`], `[b, ci, t]` →
+    /// `[b, co, t']`).
+    Conv(crate::nn::Conv),
+    /// Swap the time and channel axes (`[b, c, t]` ↔ `[b, t, c]`).
+    Transpose,
+    /// Learned absolute positions `past..past + t` added (a sliced table,
+    /// `t` from the input).
+    PosSlice(Embedding),
     /// Hyper-connection stream expansion: `[b, t, E]` → `H` identical
     /// stream-major copies `[b, t, H·E]` (the residual's start).
     HcExpand { streams: usize },
@@ -272,6 +289,10 @@ impl Block {
             Self::Add => "add",
             Self::Mul => "mul",
             Self::Head(_) => "head",
+            Self::Features => "features",
+            Self::Conv(_) => "conv",
+            Self::Transpose => "transpose",
+            Self::PosSlice(_) => "pos_slice",
             Self::HcExpand { .. } => "hc_expand",
             Self::HcMix(_) => "hc_mix",
             Self::HcCombine { .. } => "hc_combine",
@@ -291,6 +312,7 @@ impl Block {
     pub const fn state(&self) -> Option<(usize, StateKind)> {
         match self {
             Self::Attn { kind: AttnKind::Causal, state, .. } => Some((*state, StateKind::Kv)),
+            Self::Attn { kind: AttnKind::Cross { memory }, .. } => Some((*memory, StateKind::Memory)),
             Self::Delta { state, .. } => Some((*state, StateKind::Delta)),
             Self::ShortConv { state, .. } => Some((*state, StateKind::Conv)),
             Self::Ple(p) => Some((p.state, StateKind::Ple)),
@@ -307,6 +329,8 @@ pub enum StateKind {
     Conv,
     /// PLE conv history + n-gram hash window.
     Ple,
+    /// A cross-attention memory's projected k/v (set once per input).
+    Memory,
 }
 
 /// One graph node.
@@ -330,6 +354,9 @@ pub enum Modality {
     CausalLm,
     /// Token ids in, final hidden states out (no head): embedders.
     Encoder,
+    /// Features in ([`Block::Features`]), hidden states out: the encoder
+    /// half of an encoder–decoder.
+    FeatureEncoder,
 }
 
 /// A whole model.
