@@ -1226,8 +1226,14 @@ pub struct Kokoro {
     knob: KnobLevels,
     /// While calibrating the knobs: every predicted energy value.
     energy_rec: Option<Mutex<Vec<f32>>>,
-    /// Branch-drop level the loaded (pruned) weights were fine-tuned for.
-    branch_pin: usize,
+    /// The vocoder variant's convs ([`PRUNED_ASSET`]) once fetched, or,
+    /// while the variant is installed, the original convs it replaced.
+    pruned: Option<Vec<SwapConv>>,
+    /// The fine-tuned pruned vocoder is installed (branch-drop level 3).
+    variant: bool,
+    /// Output stage ([`crate::audio::post`]) on: loudness and limiter, plus
+    /// the cleanup chain with the variant.
+    post: bool,
     /// Whether [`crate::auto::tune`] finished or is deferred to
     /// [`crate::init`]'s background tune (see [`Kokoro::poll_tune`]).
     tuned: crate::auto::Tuned,
@@ -1311,9 +1317,28 @@ impl crate::auto::AutoModel for Kokoro {
     }
 
     fn set_knob(&mut self, knob: usize, setting: usize) {
+        let mut setting = setting;
+        if knob == BRANCH_KNOB {
+            let on = setting == BRANCH_LEVELS.len() - 1;
+            if self.set_vocoder_variant(on).is_err() {
+                // Not available (offline): exact.
+                setting = 0;
+            }
+        }
         if let Some(k) = self.level_knobs().get(knob) {
             k.set(setting);
         }
+    }
+
+    fn approved(&self, knob: usize, setting: usize) -> bool {
+        knob == BRANCH_KNOB && setting == BRANCH_LEVELS.len() - 1
+    }
+
+    fn load_knob(&mut self, knob: usize, setting: usize) -> Result<(), String> {
+        if knob == BRANCH_KNOB && setting == BRANCH_LEVELS.len() - 1 {
+            self.fetch_pruned().map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     fn describe_knob(&self, knob: usize, setting: usize) -> String {
@@ -1335,6 +1360,20 @@ impl crate::auto::AutoModel for Kokoro {
         Ok(serde_json::to_string(&state).ok())
     }
 }
+
+/// `kokoro.vocoder.branch_drop` levels. The last is the variant a listener
+/// approved ([`crate::auto::AutoModel::approved`]): the kernel-11 branch
+/// dropped with the rest fine-tuned to match ([`PRUNED_ASSET`]), through
+/// the cleanup chain.
+const BRANCH_LEVELS: [&str; 4] = [
+    "all branches",
+    "no kernel-11 branch at stage 2",
+    "no kernel-11 branch",
+    "no kernel-11 branch, fine-tuned (mummu-models kokoro-v1) + cleanup chain",
+];
+
+/// Index of `kokoro.vocoder.branch_drop` in [`Kokoro::level_knobs`].
+const BRANCH_KNOB: usize = 1;
 
 /// A knob whose level lives in an atomic the model reads at run time.
 struct LevelKnob<'a> {
@@ -1386,10 +1425,10 @@ impl Kokoro {
             LevelKnob {
                 name: "kokoro.vocoder.branch_drop",
                 level: &k.branch,
-                count: if self.branch_pin > 0 { 1 } else { 3 },
-                desc: Box::new(|l| ["all branches", "no kernel-11 branch at stage 2", "no kernel-11 branch"][l].into()),
+                count: BRANCH_LEVELS.len(),
+                desc: Box::new(|l| BRANCH_LEVELS[l].into()),
                 on_set: None,
-                floor: self.branch_pin,
+                floor: 0,
             },
             LevelKnob {
                 name: "kokoro.vocoder.conv_experts",
@@ -1491,6 +1530,7 @@ impl Kokoro {
 
     /// Knobs off, recorders on.
     fn begin_knob_calibration(&mut self) -> Res<()> {
+        self.set_vocoder_variant(false)?;
         for k in [&self.knob.gate, &self.knob.branch, &self.knob.moe, &self.knob.teal, &self.knob.lstm_keep, &self.knob.lstm_rank] {
             k.store(0, Ordering::Relaxed);
         }
@@ -1608,7 +1648,9 @@ impl Kokoro {
             id: String::new(),
             knob: KnobLevels::default(),
             energy_rec: None,
-            branch_pin: 0,
+            pruned: None,
+            variant: false,
+            post: true,
             tuned: crate::auto::Tuned::Done,
         };
         // Unused by inference: ALBERT's pooler, InstanceNorm running stats.
@@ -1624,14 +1666,6 @@ impl Kokoro {
         }
         let mut m = m;
         m.id = crate::auto::file_id(pth);
-        // `MUMMU_KOKORO_PRUNED`: weights from the offline pruning tool
-        // (`examples/vocoder-distill.rs`), not shipped by default.
-        if let Some(p) = std::env::var_os("MUMMU_KOKORO_PRUNED") {
-            let p = std::path::PathBuf::from(p);
-            m.apply_pruned(&p)?;
-            m.id = format!("{}-pruned-{}", m.id, crate::auto::file_id(&p));
-        }
-        m.knob.branch.store(m.branch_pin, Ordering::Relaxed);
         let cpu = crate::backend::is_flex(device);
         m.tuned = crate::auto::tune(&mut m, cpu).map_err(KokoroError::Input)?;
         Ok(m)
@@ -1670,11 +1704,7 @@ impl Kokoro {
 
     /// The weights id [`crate::auto`] tunes `pth` under, without loading it.
     pub(crate) fn weights_id_of(pth: &Path) -> String {
-        let id = crate::auto::file_id(pth);
-        match std::env::var_os("MUMMU_KOKORO_PRUNED") {
-            Some(p) => format!("kokoro-{id}-pruned-{}", crate::auto::file_id(Path::new(&p))),
-            None => format!("kokoro-{id}"),
-        }
+        format!("kokoro-{}", crate::auto::file_id(pth))
     }
 
     /// The style row Kokoro uses for `n_tokens` phonemes (pads excluded) from
@@ -1853,6 +1883,7 @@ impl Kokoro {
         let har = dc.generator.source(&f.f0, rng.as_mut());
         let pcm = readback(dc.generator.fwd(f.x, &f.s_dec, har, &f.energy, &self.knob))?;
         debug_assert_eq!(pcm.len(), f.frames * SAMPLES_PER_FRAME);
+        let pcm = self.post_process(pcm);
         let tm = Timings {
             durations: f.t_dur,
             prosody: f.t_pros,
@@ -1885,7 +1916,7 @@ impl Kokoro {
         let g = &self.decoder.generator;
         let mut rng = noise_seed.map(Rng::new);
         let har = g.source(&f.f0, rng.as_mut());
-        let pcm = readback(g.fwd(f.x, &f.s_dec, har, &f.energy, &self.knob))?;
+        let pcm = self.post_process(readback(g.fwd(f.x, &f.s_dec, har, &f.energy, &self.knob))?);
         Ok(Speech { pcm, durations: f.durations })
     }
 
@@ -1934,14 +1965,30 @@ impl Kokoro {
         let har = g.source(&f.f0, rng.as_mut());
         let [_, c, steps] = f.x.dims();
         let mut pcm = Vec::with_capacity(steps * UPSAMPLE);
+        let cfg = self.post_config();
+        let mut post = (!cfg.is_empty()).then(|| crate::audio::post::Post::new(&cfg, SAMPLE_RATE));
+        let mut ready = Vec::new();
         for w in crate::nn::stream::windows(steps, first, 512, STREAM_MARGIN) {
             let (lo, hi, a, b) = (w.ctx.start, w.ctx.end, w.keep.start, w.keep.end);
             let x = f.x.clone().slice([0..1, 0..c, lo..hi]);
             let src = har[lo * UPSAMPLE..hi * UPSAMPLE].to_vec();
             let y = readback(g.fwd(x, &f.s_dec, src, &f.energy[lo.min(f.energy.len())..hi.min(f.energy.len())], &self.knob))?;
             let chunk = &y[(a - lo) * UPSAMPLE..(b - lo) * UPSAMPLE];
-            sink(chunk);
-            pcm.extend_from_slice(chunk);
+            let chunk = match &mut post {
+                Some(p) => {
+                    ready.clear();
+                    p.push(chunk, &mut ready);
+                    if b >= steps {
+                        p.finish(&mut ready);
+                    }
+                    &ready[..]
+                }
+                None => chunk,
+            };
+            if !chunk.is_empty() {
+                sink(chunk);
+                pcm.extend_from_slice(chunk);
+            }
         }
         let tm = Timings {
             durations: f.t_dur,
@@ -1974,18 +2021,6 @@ pub struct ResBlockParams {
     pub adain2: Vec<(Vec<f32>, Vec<f32>)>,
     pub alpha1: Vec<Vec<f32>>,
     pub alpha2: Vec<Vec<f32>>,
-}
-
-/// Header of a pruned-weights file: `u64` LE header length, this JSON, then
-/// the tensors as little-endian `f32` in order.
-#[doc(hidden)]
-#[derive(serde::Serialize, serde::Deserialize)]
-pub struct PrunedHeader {
-    /// Branch-drop level the weights were fine-tuned for (see the
-    /// `kokoro.vocoder.branch_drop` knob).
-    pub branch_drop: usize,
-    /// `(resblock index, "convs1" | "convs2", layer, weight len, bias len)`.
-    pub tensors: Vec<(usize, String, usize, usize, usize)>,
 }
 
 #[doc(hidden)]
@@ -2057,41 +2092,172 @@ impl Kokoro {
         let (w, b, sh) = conv_host(&g.conv_post)?;
         Ok([ups, (w, b.unwrap_or_else(|| vec![0.0; sh[0]]), sh)])
     }
+}
 
-    /// Replace vocoder conv weights from a pruned-weights file.
-    fn apply_pruned(&mut self, path: &Path) -> Res<()> {
-        let bytes = std::fs::read(path).map_err(|e| KokoroError::Weights(format!("{}: {e}", path.display())))?;
-        let bad = |m: &str| KokoroError::Weights(format!("{}: {m}", path.display()));
-        let hl = u64::from_le_bytes(bytes.get(..8).ok_or_else(|| bad("short"))?.try_into().map_err(|_| bad("short"))?) as usize;
-        let h: PrunedHeader = serde_json::from_slice(bytes.get(8..8 + hl).ok_or_else(|| bad("header"))?).map_err(|e| bad(&e.to_string()))?;
-        let mut off = 8 + hl;
-        let mut take = |n: usize| -> Res<Vec<f32>> {
-            let b = bytes.get(off..off + 4 * n).ok_or_else(|| bad("data"))?;
-            off += 4 * n;
-            Ok(b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
-        };
-        let dev = self.device.clone();
-        for (blk, which, j, wn, bn) in &h.tensors {
-            let (w, b) = (take(*wn)?, take(*bn)?);
-            let rb = self.decoder.generator.resblocks.get_mut(*blk).ok_or_else(|| bad("resblock"))?;
-            let c = match which.as_str() {
-                "convs1" => rb.convs1.get_mut(*j),
-                "convs2" => rb.convs2.get_mut(*j),
-                _ => None,
-            }
-            .ok_or_else(|| bad("conv"))?;
-            let ((ci, co), k) = (c.channels(), c.spec().kernel);
-            let sh = [co, ci, k];
-            if w.len() != sh.iter().product::<usize>() || b.len() != sh[0] {
-                return Err(bad("shape"));
-            }
-            c.set_weights(
-                upload_ct(&w, sh[0], sh[1] * sh[2], &dev).reshape(sh),
-                Some(Tensor::<1>::from_data(TensorData::new(b, [sh[0]]), (&dev, crate::backend::float_dtype(&dev)))),
-            );
+/// The fine-tuned pruned vocoder (branch-drop level 3): a GitHub release
+/// asset of `basic-automation/mummu-models` (tag `kokoro-v1`; see that
+/// repo's `kokoro/manifest.json`), cached under
+/// [`crate::persist::models_dir`] and checked against [`PRUNED_SHA256`].
+pub const PRUNED_ASSET: &str = "kokoro-vocoder-pruned-k11.safetensors";
+const PRUNED_URL: &str =
+    "https://github.com/basic-automation/mummu-models/releases/download/kokoro-v1/kokoro-vocoder-pruned-k11.safetensors";
+/// sha256 of [`PRUNED_ASSET`].
+pub const PRUNED_SHA256: &str = "7459a578c8783c27d16bc3a8967a760c30a38ce3f6f61ce7ff19896a271cb7e0";
+
+/// One vocoder conv the variant replaces: `(resblock, convs2?, layer)` and
+/// the weights that are not installed right now.
+struct SwapConv {
+    blk: usize,
+    second: bool,
+    layer: usize,
+    w: Tensor<3>,
+    b: Tensor<1>,
+}
+
+impl Kokoro {
+    /// Fetch (once; cached and sha256-checked) and parse the variant's convs.
+    fn fetch_pruned(&mut self) -> Res<()> {
+        if self.pruned.is_some() {
+            return Ok(());
         }
-        self.branch_pin = h.branch_drop.min(2);
+        let path = crate::persist::models_dir().join("kokoro-v1").join(PRUNED_ASSET);
+        crate::hub::fetch_file_sha256(PRUNED_URL, &path, PRUNED_SHA256, |_| {})
+            .map_err(|e| KokoroError::Weights(e.to_string()))?;
+        self.pruned = Some(self.read_pruned(&path)?);
         Ok(())
+    }
+
+    /// Parse the variant's safetensors: `decoder.generator.resblocks.{i}.
+    /// convs{1,2}.{j}.{weight,bias}`, shapes checked against the model.
+    fn read_pruned(&self, path: &Path) -> Res<Vec<SwapConv>> {
+        let bad = |m: &str| KokoroError::Weights(format!("{}: {m}", path.display()));
+        let h = crate::safetensors::SafetensorsHeader::open(path).map_err(|e| bad(&e.to_string()))?;
+        let bytes = std::fs::read(path).map_err(|e| bad(&e.to_string()))?;
+        let data = |name: &str| -> Res<(Vec<f32>, Vec<usize>)> {
+            let (_, e) = h.tensors.iter().find(|(n, _)| n == name).ok_or_else(|| bad(&format!("missing {name}")))?;
+            if e.dtype != "F32" {
+                return Err(bad(&format!("{name}: dtype {}", e.dtype)));
+            }
+            let (a, b) = (h.data_offset + e.offsets.0, h.data_offset + e.offsets.1);
+            let raw = bytes.get(a as usize..b as usize).ok_or_else(|| bad("data"))?;
+            Ok((
+                raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
+                e.shape.iter().map(|d| *d as usize).collect(),
+            ))
+        };
+        let dev = &self.device;
+        let mut out = Vec::new();
+        for (name, _) in &h.tensors {
+            let Some(stem) = name.strip_suffix(".weight") else { continue };
+            let parts: Vec<&str> = stem.split('.').collect();
+            let [_, _, "resblocks", blk, which, layer] = parts[..] else {
+                return Err(bad(&format!("unexpected tensor {name}")));
+            };
+            let (blk, layer): (usize, usize) = (blk.parse().map_err(|_| bad(name))?, layer.parse().map_err(|_| bad(name))?);
+            let second = which == "convs2";
+            let rb = self.decoder.generator.resblocks.get(blk).ok_or_else(|| bad("resblock"))?;
+            let c = if second { rb.convs2.get(layer) } else { rb.convs1.get(layer) }.ok_or_else(|| bad("conv"))?;
+            let sh = c.weight().dims();
+            let (w, wsh) = data(name)?;
+            let (b, bsh) = data(&format!("{stem}.bias"))?;
+            if wsh != sh || bsh != [sh[0]] {
+                return Err(bad(&format!("{name}: shape {wsh:?}, model {sh:?}")));
+            }
+            out.push(SwapConv {
+                blk,
+                second,
+                layer,
+                w: upload_ct(&w, sh[0], sh[1] * sh[2], dev).reshape(sh),
+                b: Tensor::<1>::from_data(TensorData::new(b, [sh[0]]), (dev, crate::backend::float_dtype(dev))),
+            });
+        }
+        if out.is_empty() {
+            return Err(bad("no convs"));
+        }
+        Ok(out)
+    }
+}
+
+impl Kokoro {
+    /// Install (`true`) or remove the fine-tuned pruned vocoder: the
+    /// kernel-11 branch dropped, the other branches fine-tuned to match the
+    /// full vocoder (`examples/vocoder-distill.rs`, complex-spectrum loss),
+    /// with the full cleanup chain ([`crate::audio::post::Config::clean`])
+    /// on its output. This is level 3 of the `kokoro.vocoder.branch_drop`
+    /// knob, which [`crate::auto`] picks by itself when it is faster on this
+    /// machine; call this to force it either way. The weights are fetched
+    /// on first use ([`PRUNED_ASSET`]).
+    ///
+    /// # Errors
+    /// The weights cannot be fetched, verified or parsed, or an int8 or
+    /// expert rebuild fails.
+    pub fn set_vocoder_variant(&mut self, on: bool) -> Res<()> {
+        if on {
+            self.fetch_pruned()?;
+        }
+        if on != self.variant {
+            let g = &mut self.decoder.generator;
+            let mut touched = Vec::new();
+            for s in self.pruned.iter_mut().flatten() {
+                let rb = &mut g.resblocks[s.blk];
+                let c = if s.second { &mut rb.convs2[s.layer] } else { &mut rb.convs1[s.layer] };
+                let had_int8 = c.int8().is_some();
+                let (w, b) = (c.weight(), c.bias().ok_or_else(|| KokoroError::Weights("conv without bias".into()))?);
+                c.set_weights(std::mem::replace(&mut s.w, w), Some(std::mem::replace(&mut s.b, b)));
+                if had_int8 {
+                    let amax = c.amax().map(<[f32]>::to_vec);
+                    crate::auto::QuantSite::quantise(c, amax).map_err(KokoroError::Weights)?;
+                }
+                touched.push((s.blk, s.layer));
+            }
+            touched.sort_unstable();
+            touched.dedup();
+            for (blk, j) in touched {
+                let rb = &mut g.resblocks[blk];
+                if let Some(spec) = rb.moe.get(j).and_then(|m| m.as_ref()).map(|m| m.spec.clone()) {
+                    rb.moe[j] = Some(rb.build_moe(j, spec)?);
+                }
+            }
+            self.variant = on;
+        }
+        let top = BRANCH_LEVELS.len() - 1;
+        // Off from the variant: back to all branches (a lower drop level
+        // without the fine-tune is a different, judged setting).
+        let level = match KnobLevels::get(&self.knob.branch) {
+            _ if on => top,
+            l if l >= top => 0,
+            l => l,
+        };
+        self.knob.branch.store(level, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Is the fine-tuned pruned vocoder installed?
+    #[must_use]
+    pub const fn vocoder_variant(&self) -> bool {
+        self.variant
+    }
+
+    /// Turn the output stage off (raw vocoder output, as the reference
+    /// implementation produces it: what parity tests compare) or back on.
+    pub const fn set_post_processing(&mut self, on: bool) {
+        self.post = on;
+    }
+
+    /// The output stage in use: loudness and limiter on every output (the
+    /// vocoder alone is about −30 dBFS), the whole chain with the variant.
+    fn post_config(&self) -> crate::audio::post::Config {
+        use crate::audio::post::Config;
+        match (self.post, self.variant) {
+            (false, _) => Config::default(),
+            (true, false) => Config::level(),
+            (true, true) => Config::clean(),
+        }
+    }
+
+    fn post_process(&self, pcm: Vec<f32>) -> Vec<f32> {
+        let cfg = self.post_config();
+        if cfg.is_empty() { pcm } else { crate::audio::post::process(&cfg, &pcm, SAMPLE_RATE) }
     }
 }
 

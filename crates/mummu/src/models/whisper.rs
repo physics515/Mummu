@@ -617,11 +617,6 @@ mod tests {
         }
     }
 
-    /// Transcribes a Kokoro clip of a Tang sentence. Needs the checkpoint
-    /// (`MUMMU_WHISPER_DIR` or a known location, see [`crate::eval`]) and a
-    /// 24 kHz f32 clip at `MUMMU_WHISPER_CLIP` (its text in
-    /// `MUMMU_WHISPER_CLIP_TEXT`, default: the Kokoro golden `s1` sentence);
-    /// skips otherwise.
     /// Graph vs hand-written forward on the real checkpoint (`whisper_dir`):
     /// identical transcript, per-step logits within 1e-5 (the conv stem is
     /// the shared shifted-GEMM conv, not burn's), encoder output close.
@@ -661,13 +656,23 @@ mod tests {
         assert!(worst <= 1e-5 * la.iter().flatten().fold(1f32, |m, v| m.max(v.abs())), "logits drift {worst}");
     }
 
+    /// Transcribes a Kokoro clip of a Tang sentence. Needs the checkpoint
+    /// (`MUMMU_WHISPER_DIR` or a known location, see [`crate::eval`]), a
+    /// 24 kHz f32 clip at `MUMMU_WHISPER_CLIP`, and its text in a sidecar
+    /// `.txt` next to it (`clip-s1.f32` → `clip-s1.txt`); skips otherwise.
     #[test]
     fn transcribes_a_kokoro_clip() {
         let (Some(dir), Some(clip)) = (crate::eval::whisper_dir(), std::env::var_os("MUMMU_WHISPER_CLIP")) else {
             eprintln!("skipped: no whisper checkpoint / MUMMU_WHISPER_CLIP");
             return;
         };
-        let pcm: Vec<f32> = std::fs::read(clip)
+        let sidecar = std::path::Path::new(&clip).with_extension("txt");
+        let Ok(want) = std::fs::read_to_string(&sidecar) else {
+            eprintln!("skipped: no clip text at {}", sidecar.display());
+            return;
+        };
+        let want = want.trim();
+        let pcm: Vec<f32> = std::fs::read(&clip)
             .expect("clip")
             .chunks_exact(4)
             .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -675,9 +680,7 @@ mod tests {
         let w = Whisper::load(&dir, &crate::backend::cpu_device()).expect("load whisper");
         let text = w.transcribe(&resample(&pcm, 24_000, SAMPLE_RATE)).expect("transcribe");
         eprintln!("transcript: {text:?}");
-        let want = std::env::var("MUMMU_WHISPER_CLIP_TEXT")
-            .unwrap_or_else(|_| "We sent nearly 2 million AI prompts containing unique, trackable secrets to AI providers, then watched where those secrets surfaced.".into());
-        let wer = crate::eval::wer(&want, &text);
+        let wer = crate::eval::wer(want, &text);
         assert!(wer <= 0.25, "WER {wer:.2} for {text:?}");
     }
 }

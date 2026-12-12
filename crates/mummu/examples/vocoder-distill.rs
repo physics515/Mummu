@@ -1,7 +1,7 @@
 //! Offline structured pruning of Kokoro's vocoder with light fine-tuning by
 //! self-distillation (no dataset):
 //!
-//! `vocoder-distill PTH VOICE.f32 OUT.bin [SENTENCES] [STEPS] [STAGES] [CROP]`
+//! `vocoder-distill PTH VOICE.f32 OUT.safetensors [SENTENCES] [STEPS] [STAGES] [CROP]`
 //! (`--features distill`).
 //!
 //! The pruning: each upsampling stage averages three `AdaINResBlock1`
@@ -16,10 +16,11 @@
 //! statistics as at inference; `CROP` > 0 trains on random crops of that
 //! many stage-1 steps instead, which is faster but generalises badly)
 //! captured from the full model synthesising synthetic phoneme sentences (a
-//! bigram walk over the built-in sample's ids). The result is a
-//! pruned-weights file for `MUMMU_KOKORO_PRUNED`; it pins the matching
-//! `kokoro.vocoder.branch_drop` level. Nothing here is shipped or loaded by
-//! default.
+//! bigram walk over the built-in sample's ids). The result is a safetensors
+//! file of the fine-tuned convs (`decoder.generator.resblocks.{i}.convs{1,2}.
+//! {j}.{weight,bias}`, `[co, ci, k]`); the `STAGES = both` run with the
+//! complex-spectrum loss is what ships as Kokoro's vocoder variant
+//! (`mummu-models` release `kokoro-v1`, [`Kokoro::set_vocoder_variant`]).
 //!
 //! Reports the held-out RMS error of the output log-magnitude (dB) before
 //! and after fine-tuning.
@@ -29,7 +30,7 @@ use std::path::Path;
 use burn::tensor::module::{conv_transpose1d, conv1d};
 use burn::tensor::ops::{ConvOptions, ConvTransposeOptions};
 use burn::tensor::{Device, Tensor, TensorData, activation};
-use mummu::models::kokoro::{Kokoro, PrunedHeader, ResBlockParams, read_voice};
+use mummu::models::kokoro::{Kokoro, ResBlockParams, read_voice};
 
 
 struct Rng(u64);
@@ -245,7 +246,7 @@ fn split(y: Tensor<3>) -> (Tensor<3>, Tensor<3>) {
 #[allow(clippy::too_many_lines)]
 fn main() {
     let a: Vec<String> = std::env::args().collect();
-    assert!(a.len() >= 4, "usage: vocoder-distill PTH VOICE.f32 OUT.bin [SENTENCES] [STEPS] [both|last]");
+    assert!(a.len() >= 4, "usage: vocoder-distill PTH VOICE.f32 OUT.safetensors [SENTENCES] [STEPS] [both|last]");
     let n_sent: usize = a.get(4).map_or(96, |s| s.parse().expect("sentences"));
     let steps: usize = a.get(5).map_or(600, |s| s.parse().expect("steps"));
     let drop0 = a.get(6).map(String::as_str) != Some("last");
@@ -254,7 +255,6 @@ fn main() {
     // SAFETY: single-threaded here, before any other thread reads the env.
     unsafe {
         std::env::set_var("MUMMU_AUTO", "off");
-        std::env::remove_var("MUMMU_KOKORO_PRUNED");
     }
     let dev = mummu::backend::cpu_device();
     let mut model = Kokoro::load(Path::new(&a[1]), &dev).expect("load");
@@ -412,27 +412,31 @@ fn main() {
     }
     let after = eval(&student, "kernel-11 branch dropped, fine-tuned");
     eprintln!("output log-magnitude error {before:.2} dB -> {after:.2} dB");
-    let mut tensors = Vec::new();
-    let mut blobs: Vec<Vec<f32>> = Vec::new();
+    // Safetensors: JSON header (8-byte aligned) then the f32 payload.
+    let mut header = serde_json::Map::new();
+    header.insert("__metadata__".into(), serde_json::json!({ "branch_drop": if drop0 { "2" } else { "1" } }));
+    let mut payload: Vec<u8> = Vec::new();
     for (br, &blk) in student.iter().zip(&train_idx) {
         for l in 0..3 {
             for (which, w, b) in [("convs1", &br.w1[l], &br.b1[l]), ("convs2", &br.w2[l], &br.b2[l])] {
+                let shape = w.dims();
                 let (w, b) = (host(w.clone().detach()), host(b.clone().detach()));
-                tensors.push((blk, which.to_string(), l, w.len(), b.len()));
-                blobs.push(w);
-                blobs.push(b);
+                for (suffix, v, sh) in [("weight", w, shape.to_vec()), ("bias", b, vec![shape[0]])] {
+                    let at = payload.len();
+                    payload.extend(v.iter().flat_map(|f| f.to_le_bytes()));
+                    header.insert(
+                        format!("decoder.generator.resblocks.{blk}.{which}.{l}.{suffix}"),
+                        serde_json::json!({ "dtype": "F32", "shape": sh, "data_offsets": [at, payload.len()] }),
+                    );
+                }
             }
         }
     }
-    let header = PrunedHeader { branch_drop: if drop0 { 2 } else { 1 }, tensors };
-    let h = serde_json::to_vec(&header).expect("header");
+    let mut h = serde_json::to_vec(&header).expect("header");
+    h.resize(h.len().div_ceil(8) * 8, b' ');
     let mut out = (h.len() as u64).to_le_bytes().to_vec();
     out.extend_from_slice(&h);
-    for b in blobs {
-        for f in b {
-            out.extend_from_slice(&f.to_le_bytes());
-        }
-    }
+    out.extend_from_slice(&payload);
     std::fs::write(&a[3], out).expect("write");
     eprintln!("wrote {}", a[3]);
 }
