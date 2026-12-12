@@ -6,20 +6,28 @@
 //! per-model files own only architecture wiring and weight-key remaps.
 
 mod attention;
-mod conv;
+pub mod conv;
+pub mod conv_moe;
 pub mod gdn;
+pub mod lstm;
 mod linear;
 mod mlp;
 mod moe;
 mod norm;
+pub mod onboard;
+pub mod stft;
+pub mod stream;
 mod rope;
 pub mod static_kv;
 
 pub use attention::{
-    GqaAttention, GqaAttentionConfig, HeadShape, LayerKv, PositionTables, causal_mask, kv_append, kv_append_as,
+    GqaAttention, GqaAttentionConfig, HeadShape, attend_bidirectional, LayerKv, PositionTables, causal_mask, kv_append, kv_append_as,
     kv_f16_enabled, repeat_kv,
 };
-pub use conv::{ConvState, ShortConv, ShortConvConfig, causal_conv};
+pub use conv::{
+    Conv, ConvSpec, ConvState, ConvT, Pad, ShortConv, ShortConvConfig, causal_conv, conv1d, fold_batch_norm,
+    fold_weight_norm,
+};
 pub use gdn::{
     DeltaState, GatedDeltaNet, GatedDeltaNetConfig, GdnGate, GdnL2, HybridCache, gdn_l2_probe,
 };
@@ -31,7 +39,8 @@ pub mod moe_adapt;
 pub mod packed_gemv;
 pub mod refarith;
 pub use moe::{
-    DeviceExpert, ExpertExec, ExpertPool, ExpertWeights, MoeExperts, MoeFfn, Routing, SparseMoe,
+    DeviceExpert, ExpertExec, ExpertPool, ExpertWeights, MoeExperts, MoeFfn, Routing, SeqLayout, SeqState,
+    SparseMoe, set_experts_only,
     coverage_route,
     SparseMoeConfig, SparseMoePerExpert, StagedExpert, trace_layer, trace_us,
 };

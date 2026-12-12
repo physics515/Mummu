@@ -579,6 +579,41 @@ pub trait ExpertExec: Send + Sync {
     fn gate_energy(&self, _x: &[f32], rows: usize, _hidden: usize) -> Vec<f32> {
         vec![f32::INFINITY; rows]
     }
+    /// Sequence form: the output channels (indices into the layer's output)
+    /// this expert writes, in the order [`Self::run_seq`] emits them. Empty
+    /// for a row expert of a pool that never runs sequences.
+    fn out_channels(&self) -> &[usize] {
+        &[]
+    }
+
+    /// Time steps of input this expert reads left / right of an output step
+    /// (a conv's receptive field; recurrent and row experts: none).
+    fn halo(&self) -> (usize, usize) {
+        (0, 0)
+    }
+
+    /// Sequence form: run on the whole input `x` of a sequence layer and
+    /// return this expert's channels. `expert` is its index in the layer,
+    /// the key of its carried state. Default: a row expert over `[b, t, c]`.
+    fn run_seq(&self, x: Tensor<3>, _expert: usize, _state: &mut SeqState) -> Tensor<3> {
+        let [b, t, c] = x.dims();
+        let y = self.run_tensor(x.reshape([b * t, c]));
+        let o = y.dims()[1];
+        y.reshape([b, t, o])
+    }
+
+    /// Router signal of a sequence expert for input `x` (higher: more
+    /// output). Default: always run.
+    fn seq_energy(&self, _x: &Tensor<3>) -> f32 {
+        f32::INFINITY
+    }
+
+    /// Int8 form: the output lane groups (bit `g` = channels
+    /// `g·LANE..(g+1)·LANE`) this expert owns in its layer's int8 kernel
+    /// ([`ExpertPool::run_int8`]). 0: not an int8 expert.
+    fn int8_groups(&self) -> u64 {
+        0
+    }
 }
 
 /// [`ExpertWeights`] on a concrete backend's device, exposed as an
@@ -3356,4 +3391,235 @@ mod tests {
         assert!(ExpertPool::worth_retier(1.5, 1.0));
     }
 
+}
+
+// ===========================================================================
+// Sequence experts. An expert of a sequence layer is a slice of that layer's
+// output channels computed over the whole time axis: a shifted-GEMM conv
+// (it reads a time halo around every output step), a recurrent cell (it
+// carries state across calls), or a row FFN / projection. The pool runs the
+// active ones and scatters their channels into the layer's output; with
+// every expert active that is the dense layer, exactly. Executors that only
+// implement the row form are row experts here (halo 0, no state).
+// ===========================================================================
+
+/// Channel axis of a sequence layer's tensors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeqLayout {
+    /// `[b, c, t]` (convs).
+    Channels,
+    /// `[b, t, c]` (projections, recurrent cells).
+    Rows,
+}
+
+impl SeqLayout {
+    /// The channel dimension.
+    #[must_use]
+    pub const fn dim(self) -> usize {
+        match self {
+            Self::Channels => 1,
+            Self::Rows => 2,
+        }
+    }
+}
+
+/// State a sequence layer carries between calls, per expert (recurrent
+/// `(h, c)`, a streaming conv's halo tail). Empty and not carrying: every
+/// call is a whole sequence.
+#[derive(Default)]
+pub struct SeqState {
+    slots: std::collections::HashMap<usize, Box<dyn std::any::Any + Send>>,
+    carry: bool,
+}
+
+impl SeqState {
+    /// Whole-sequence calls: nothing is kept.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Streaming calls: experts keep their state here between calls.
+    #[must_use]
+    pub fn carrying() -> Self {
+        Self { carry: true, ..Self::default() }
+    }
+
+    /// Does this state carry across calls?
+    #[must_use]
+    pub const fn carries(&self) -> bool {
+        self.carry
+    }
+
+    /// Expert `e`'s state, taken out (put it back with [`Self::put`]).
+    pub fn take<T: 'static>(&mut self, e: usize) -> Option<T> {
+        let b = self.slots.remove(&e)?;
+        b.downcast::<T>().ok().map(|b| *b)
+    }
+
+    /// Keep expert `e`'s state (only when carrying).
+    pub fn put<T: Send + 'static>(&mut self, e: usize, v: T) {
+        if self.carry {
+            self.slots.insert(e, Box::new(v));
+        }
+    }
+
+    /// Forget everything (a new stream).
+    pub fn clear(&mut self) {
+        self.slots.clear();
+    }
+}
+
+static EXPERTS_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Check hook, not a setting: run sequence layers expert by expert even with
+/// every expert active (no grouped executor), so a test can confirm the
+/// experts alone reproduce the dense model. Off in normal use.
+#[doc(hidden)]
+pub fn set_experts_only(on: bool) {
+    EXPERTS_ONLY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn experts_only() -> bool {
+    EXPERTS_ONLY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+impl ExpertPool {
+    /// Run sequence layer `layer` on `x` (`layout`), output `out_dim`
+    /// channels. `grouped` is every expert of the layer as one executor (the
+    /// grouped GEMM over all of them, channels in layer order): with every
+    /// expert active and no carried state it runs instead of the experts one
+    /// by one. Otherwise the active experts (all at keep 1; by the coverage
+    /// router over [`ExpertExec::seq_energy`] below that) each run
+    /// [`ExpertExec::run_seq`] and their [`ExpertExec::out_channels`] are
+    /// scattered into the output; channels of skipped experts are zero.
+    ///
+    /// # Panics
+    /// An expert's output disagrees with its channel list.
+    pub fn run_seq(
+        &self,
+        layer: usize,
+        x: Tensor<3>,
+        layout: SeqLayout,
+        out_dim: usize,
+        grouped: Option<&dyn Fn(Tensor<3>) -> Tensor<3>>,
+        state: &mut SeqState,
+    ) -> Tensor<3> {
+        let n = self.row_len(layer);
+        let keep = self.keep_fraction();
+        let count = |e: usize| {
+            self.hits[layer][e].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        };
+        if keep >= 1.0
+            && !state.carries()
+            && !experts_only()
+            && let Some(g) = grouped
+        {
+            (0..n).for_each(count);
+            return g(x);
+        }
+        let execs: Vec<std::sync::Arc<dyn ExpertExec>> = (0..n).map(|e| self.get(layer, e)).collect();
+        let active: Vec<usize> = if keep >= 1.0 {
+            (0..n).collect()
+        } else {
+            let energies: Vec<Vec<f32>> = execs.iter().map(|e| vec![e.seq_energy(&x)]).collect();
+            let rows = coverage_route(&energies, &[], 1, keep);
+            (0..n).filter(|&e| !rows[e].is_empty()).collect()
+        };
+        let dim = layout.dim();
+        let mut parts = Vec::with_capacity(active.len() + 1);
+        let mut src = vec![usize::MAX; out_dim];
+        let mut at = 0;
+        let mut identity = active.len() == n;
+        for &e in &active {
+            count(e);
+            let y = execs[e].run_seq(x.clone(), e, state);
+            let chans = execs[e].out_channels();
+            assert_eq!(y.dims()[dim], chans.len(), "expert {e}: output vs channel list");
+            for &c in chans {
+                identity &= c == at;
+                src[c] = at;
+                at += 1;
+            }
+            parts.push(y);
+        }
+        if identity && at == out_dim {
+            return if parts.len() == 1 { parts.pop().expect("one part") } else { Tensor::cat(parts, dim) };
+        }
+        // Scatter: one zero channel stands in for every skipped one.
+        let mut shape = parts.first().map_or_else(|| x.dims(), Tensor::dims);
+        shape[dim] = 1;
+        let device = x.device();
+        parts.push(Tensor::<3>::zeros(shape, (&device, x.dtype())));
+        let idx: Vec<i64> = src
+            .iter()
+            .map(|&s| i64::try_from(if s == usize::MAX { at } else { s }).expect("channel fits i64"))
+            .collect();
+        let idx = Tensor::<1, burn::tensor::Int>::from_data(burn::tensor::TensorData::new(idx, [out_dim]), &device);
+        Tensor::cat(parts, dim).select(dim, idx)
+    }
+}
+
+impl ExpertPool {
+    /// Int8 sequence layer `layer` on pre-quantised time-major input: the
+    /// host vocoder path. Every expert of the layer is a set of output lane
+    /// groups of the layer's int8 kernel `q` ([`ExpertExec::int8_groups`]),
+    /// and the caller's [`crate::flex::conv_i8::Plan`] carries the per-chunk
+    /// routing (frame gate, channel experts, magnitude masks). Normally all
+    /// active experts run as one grouped kernel call; under
+    /// [`set_experts_only`] each runs on its own and owns its lanes of `out`.
+    /// Returns the output moments as [`crate::flex::conv_i8::QConv1d::conv_plan`].
+    ///
+    /// # Panics
+    /// The plan's output groups are not lane groups.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_int8(
+        &self,
+        layer: usize,
+        q: &crate::flex::conv_i8::QConv1d,
+        xq: &[i8],
+        xs: &[f32],
+        t: usize,
+        out: &mut [f32],
+        accumulate: bool,
+        plan: &crate::flex::conv_i8::Plan<'_>,
+    ) -> crate::flex::conv_i8::Moments {
+        use crate::flex::conv_i8::{CHUNK, LANE, Moments, Plan};
+        let n = self.row_len(layer);
+        let masks: Vec<u64> = (0..n).map(|e| self.get(layer, e).int8_groups()).collect();
+        assert!(plan.out_groups.is_none() || plan.out_group == LANE, "int8 experts: lane-group plan");
+        for (e, &m) in masks.iter().enumerate() {
+            if plan.out_groups.is_none_or(|g| g.iter().any(|g| g & m != 0)) {
+                self.hits[layer][e].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        if !experts_only() || masks.iter().any(|&m| m == 0) {
+            return q.conv_plan(xq, xs, t, out, accumulate, plan);
+        }
+        let (rows, cop, co) = (q.out_len(t), q.co_padded(), q.co());
+        let chunks = rows.div_ceil(CHUNK);
+        let base = out.to_vec();
+        for &m in &masks {
+            let mut tmp = if accumulate { base.clone() } else { vec![0.0f32; base.len()] };
+            let em: Vec<u64> = (0..chunks).map(|b| plan.out_groups.map_or(m, |g| g[b] & m)).collect();
+            let pe = Plan { out_groups: Some(&em), out_group: LANE, ..*plan };
+            let _ = q.conv_plan(xq, xs, t, &mut tmp, accumulate, &pe);
+            for r in 0..rows {
+                for g in 0..cop.div_ceil(LANE) {
+                    if m >> g & 1 == 1 {
+                        let (lo, hi) = (r * cop + g * LANE, r * cop + ((g + 1) * LANE).min(cop));
+                        out[lo..hi].copy_from_slice(&tmp[lo..hi]);
+                    }
+                }
+            }
+        }
+        let parts = (0..chunks)
+            .filter(|&b| accumulate || plan.run.is_none_or(|r| r[b]))
+            .map(|b| {
+                let steps = CHUNK.min(rows - b * CHUNK);
+                Moments::of(&out[b * CHUNK * cop..], cop, co, steps)
+            })
+            .collect();
+        Moments::merge(parts, co)
+    }
 }

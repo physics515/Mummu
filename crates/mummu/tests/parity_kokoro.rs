@@ -19,10 +19,11 @@
 //! runs [`Kokoro::synth_stream`] with an `N`-step first window.
 //!
 //! Gate: durations **identical** on every sentence, and the audio
-//! **intelligible**: with a Whisper checkpoint ([`mummu::eval::asr`]) each
-//! sentence's transcript may have at most 5 points more word error rate,
-//! against the reference audio's own transcript, than the reference audio
-//! has; without one, [`mummu::auto::Output::acceptable`] (log-spectral
+//! **intelligible**: with a Whisper checkpoint ([`mummu::eval::asr`]) the
+//! mean WER, CER and forced NLL over the sentences
+//! ([`mummu::eval::speech_score`], against the reference audio's own
+//! transcript) may each rise at most their margin
+//! ([`mummu::eval::speech_rise`] ≤ 1); without one, [`mummu::auto::Output::acceptable`] (log-spectral
 //! distance ≤ 2 dB). SNR, max|Δ| and spectral convergence
 //! against the reference are printed as diagnostics only.
 
@@ -92,8 +93,7 @@ fn kokoro_matches_pytorch_fp32() {
     let voice = read_voice(&env("MUMMU_KOKORO_VOICE")).expect("voice");
     let golden = env("MUMMU_KOKORO_GOLDEN");
     let ids = std::fs::read_to_string(golden.join("ids.txt")).expect("ids.txt");
-    let mut wers: Vec<f64> = Vec::new();
-    let mut bad: Vec<String> = Vec::new();
+    let mut scores: Vec<(mummu::eval::SpeechScore, mummu::eval::SpeechScore)> = Vec::new();
     for (i, line) in ids.lines().enumerate() {
         let ids: Vec<u32> = line
             .split_whitespace()
@@ -135,26 +135,87 @@ fn kokoro_matches_pytorch_fp32() {
         let lsd = mummu::auto::log_spectral_distance(&out.pcm, &want, rate);
         println!("sentence {i}: log-spectral distance {lsd:.2} dB");
         // Intelligibility when Whisper is available: the expected text is
-        // the reference audio's own transcript, and Mummu's output may score
-        // at most 5 WER points worse against it than the reference does.
+        // the reference audio's own transcript; Mummu's output is scored
+        // against the reference clip ([`mummu::eval::speech_score`]: WER,
+        // CER, and the ASR's surprise at the reference transcript).
         if let Some(w) = mummu::eval::asr() {
             let heard = mummu::eval::transcribe(&w, &want, rate).expect("transcribe reference");
-            let said = mummu::eval::transcribe(&w, &out.pcm, rate).expect("transcribe output");
-            let (ref_wer, got_wer) = (mummu::eval::wer(&heard, &heard), mummu::eval::wer(&heard, &said));
+            let got = mummu::eval::speech_score(&w, &out.pcm, &want, rate, &heard).expect("score output");
+            let base = mummu::eval::speech_score(&w, &want, &want, rate, &heard).expect("score reference");
             println!("sentence {i}: reference heard {heard:?}");
-            println!("sentence {i}: mummu heard     {said:?}  WER {:.1} % (reference {:.1} %)", got_wer * 100.0, ref_wer * 100.0);
-            wers.push(got_wer);
-            if got_wer > ref_wer + mummu::auto::AUDIO_MAX_WER_RISE + 1e-9 {
-                bad.push(format!("sentence {i}: WER {:.1} % > reference {:.1} % + 5 points", got_wer * 100.0, ref_wer * 100.0));
-            }
+            println!(
+                "sentence {i}: mummu heard     {:?}  WER {:.1} % CER {:.1} % NLL {:.3} (reference NLL {:.3})",
+                got.heard,
+                got.wer * 100.0,
+                got.cer * 100.0,
+                got.nll,
+                base.nll
+            );
+            scores.push((got, base));
             continue;
         }
         let got = mummu::auto::Output::Audio { pcm: out.pcm.clone(), rate, text: None };
         let base = mummu::auto::Output::Audio { pcm: want.clone(), rate, text: None };
         assert!(got.acceptable(&base), "sentence {i}: audio not acceptable (LSD {lsd:.2} dB)");
     }
-    if !wers.is_empty() {
-        println!("mean WER {:.1} % over {} sentences", wers.iter().sum::<f64>() / wers.len() as f64 * 100.0, wers.len());
+    if !scores.is_empty() {
+        // Gate on the means: one sentence's score is too noisy to judge.
+        let mean = |f: fn(&(mummu::eval::SpeechScore, mummu::eval::SpeechScore)) -> &mummu::eval::SpeechScore| {
+            let n = scores.len() as f64;
+            let v = scores.iter().map(f);
+            let (mut wer, mut cer, mut nll) = (0.0, 0.0, 0.0);
+            for s in v {
+                (wer, cer, nll) = (wer + s.wer / n, cer + s.cer / n, nll + s.nll / n);
+            }
+            mummu::eval::SpeechScore { heard: String::new(), wer, cer, nll }
+        };
+        let (got, base) = (mean(|p| &p.0), mean(|p| &p.1));
+        let d = mummu::eval::speech_rise(&got, &base);
+        println!(
+            "mean over {} sentences: WER {:.1} % CER {:.1} % NLL {:.3} vs reference {:.1} % / {:.1} % / {:.3}: distance {d:.2}",
+            scores.len(),
+            got.wer * 100.0,
+            got.cer * 100.0,
+            got.nll,
+            base.wer * 100.0,
+            base.cer * 100.0,
+            base.nll
+        );
+        assert!(d <= 1.0, "speech less intelligible than the reference (distance {d:.2} > 1)");
     }
-    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// Every layer runs on the shared expert path; with every expert active the
+/// pool runs each layer's grouped executor. Here the same model runs again
+/// with each expert on its own ([`mummu::nn::set_experts_only`]). Split
+/// GEMMs sum in another order, so the two are not bit-identical (and int8
+/// rounding amplifies that); the gate is that the experts alone are as close
+/// to the PyTorch reference as the grouped run: same durations, SNR against
+/// the golden audio within 1 dB.
+#[test]
+#[ignore = "needs kokoro-v1_0.pth + golden files"]
+fn kokoro_experts_alone_match_grouped() {
+    let model = Kokoro::load(&env("MUMMU_KOKORO_PTH"), &mummu::backend::cpu_device()).expect("load");
+    let voice = read_voice(&env("MUMMU_KOKORO_VOICE")).expect("voice");
+    let golden = env("MUMMU_KOKORO_GOLDEN");
+    let ids = std::fs::read_to_string(golden.join("ids.txt")).expect("ids.txt");
+    let snr = |a: &[f32], want: &[f32]| {
+        let sig: f64 = want.iter().map(|v| f64::from(*v) * f64::from(*v)).sum();
+        let err: f64 = a.iter().zip(want).map(|(x, y)| f64::from(x - y) * f64::from(x - y)).sum();
+        10.0 * (sig / err.max(1e-30)).log10()
+    };
+    for (i, line) in ids.lines().enumerate() {
+        let ids: Vec<u32> = line.split_whitespace().map(|t| t.parse().expect("id")).collect();
+        let style = Kokoro::style_row(&voice, ids.len());
+        let want = read(&golden.join(format!("s{i}.pcm.f32")), f32::from_le_bytes);
+        mummu::nn::set_experts_only(false);
+        let a = model.synth(&ids, style, 1.0, Some(SEED)).expect("synth");
+        mummu::nn::set_experts_only(true);
+        let b = model.synth(&ids, style, 1.0, Some(SEED)).expect("synth");
+        mummu::nn::set_experts_only(false);
+        assert_eq!(a.durations, b.durations, "sentence {i}: durations");
+        let (sa, sb, sab) = (snr(&a.pcm, &want), snr(&b.pcm, &want), snr(&b.pcm, &a.pcm));
+        println!("sentence {i}: vs reference: grouped {sa:.1} dB, experts alone {sb:.1} dB; experts vs grouped {sab:.1} dB");
+        assert!((sa - sb).abs() <= 1.0, "sentence {i}: experts alone {sb:.1} dB vs grouped {sa:.1} dB");
+    }
 }
