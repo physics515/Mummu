@@ -15,6 +15,8 @@ mod mlp;
 mod moe;
 mod norm;
 pub mod onboard;
+pub mod stft;
+pub mod stream;
 mod rope;
 pub mod static_kv;
 
@@ -38,7 +40,7 @@ pub mod packed_gemv;
 pub mod refarith;
 pub use moe::{
     DeviceExpert, ExpertExec, ExpertPool, ExpertWeights, MoeExperts, MoeFfn, Routing, SeqLayout, SeqState,
-    SparseMoe, seq_ungrouped,
+    SparseMoe, set_experts_only,
     coverage_route,
     SparseMoeConfig, SparseMoePerExpert, StagedExpert, trace_layer, trace_us,
 };

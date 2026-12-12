@@ -476,7 +476,7 @@ pub struct Conv {
     co: usize,
     taps: Taps,
     bias: Option<Tensor<1>>,
-    int8: Option<crate::flex::conv_i8::QConv1d>,
+    int8: Option<std::sync::Arc<crate::flex::conv_i8::QConv1d>>,
     /// While calibrating: running per-input-channel `max |x|`.
     calib: Option<std::sync::Mutex<Vec<f32>>>,
     /// Calibrated per-input-channel `max |x|` (kept for export).
@@ -586,8 +586,14 @@ impl Conv {
 
     /// The int8 kernel, once quantised.
     #[must_use]
-    pub const fn int8(&self) -> Option<&crate::flex::conv_i8::QConv1d> {
-        self.int8.as_ref()
+    pub fn int8(&self) -> Option<&crate::flex::conv_i8::QConv1d> {
+        self.int8.as_deref()
+    }
+
+    /// The int8 kernel, shared (its experts hold it too).
+    #[must_use]
+    pub fn int8_shared(&self) -> Option<std::sync::Arc<crate::flex::conv_i8::QConv1d>> {
+        self.int8.clone()
     }
 
     /// The PyTorch-layout weight `[co, ci/g, k]` on the host.
@@ -635,12 +641,12 @@ impl Conv {
         let w = self.weight_host();
         let b = self.bias.clone().map(host);
         let (dil, pad) = (self.spec.dilation, self.spec.pads().0);
-        self.int8 = Some(match &self.amax {
+        self.int8 = Some(std::sync::Arc::new(match &self.amax {
             Some(a) if a.iter().any(|v| *v > 0.0) => {
                 crate::flex::conv_i8::QConv1d::new_smoothed(&w, b.as_deref(), co, ci, k, dil, pad, a, SMOOTH_ALPHA)
             }
             _ => crate::flex::conv_i8::QConv1d::new(&w, b.as_deref(), co, ci, k, dil, pad),
-        });
+        }));
     }
 }
 

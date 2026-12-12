@@ -184,3 +184,38 @@ fn kokoro_matches_pytorch_fp32() {
         assert!(d <= 1.0, "speech less intelligible than the reference (distance {d:.2} > 1)");
     }
 }
+
+/// Every layer runs on the shared expert path; with every expert active the
+/// pool runs each layer's grouped executor. Here the same model runs again
+/// with each expert on its own ([`mummu::nn::set_experts_only`]). Split
+/// GEMMs sum in another order, so the two are not bit-identical (and int8
+/// rounding amplifies that); the gate is that the experts alone are as close
+/// to the PyTorch reference as the grouped run: same durations, SNR against
+/// the golden audio within 1 dB.
+#[test]
+#[ignore = "needs kokoro-v1_0.pth + golden files"]
+fn kokoro_experts_alone_match_grouped() {
+    let model = Kokoro::load(&env("MUMMU_KOKORO_PTH"), &mummu::backend::cpu_device()).expect("load");
+    let voice = read_voice(&env("MUMMU_KOKORO_VOICE")).expect("voice");
+    let golden = env("MUMMU_KOKORO_GOLDEN");
+    let ids = std::fs::read_to_string(golden.join("ids.txt")).expect("ids.txt");
+    let snr = |a: &[f32], want: &[f32]| {
+        let sig: f64 = want.iter().map(|v| f64::from(*v) * f64::from(*v)).sum();
+        let err: f64 = a.iter().zip(want).map(|(x, y)| f64::from(x - y) * f64::from(x - y)).sum();
+        10.0 * (sig / err.max(1e-30)).log10()
+    };
+    for (i, line) in ids.lines().enumerate() {
+        let ids: Vec<u32> = line.split_whitespace().map(|t| t.parse().expect("id")).collect();
+        let style = Kokoro::style_row(&voice, ids.len());
+        let want = read(&golden.join(format!("s{i}.pcm.f32")), f32::from_le_bytes);
+        mummu::nn::set_experts_only(false);
+        let a = model.synth(&ids, style, 1.0, Some(SEED)).expect("synth");
+        mummu::nn::set_experts_only(true);
+        let b = model.synth(&ids, style, 1.0, Some(SEED)).expect("synth");
+        mummu::nn::set_experts_only(false);
+        assert_eq!(a.durations, b.durations, "sentence {i}: durations");
+        let (sa, sb, sab) = (snr(&a.pcm, &want), snr(&b.pcm, &want), snr(&b.pcm, &a.pcm));
+        println!("sentence {i}: vs reference: grouped {sa:.1} dB, experts alone {sb:.1} dB; experts vs grouped {sab:.1} dB");
+        assert!((sa - sb).abs() <= 1.0, "sentence {i}: experts alone {sb:.1} dB vs grouped {sa:.1} dB");
+    }
+}

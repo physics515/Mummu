@@ -595,7 +595,7 @@ impl AdaInResBlock1 {
                 out_group: LANE,
                 out_fill: moe.map(|m| m.spec.fill_y.as_slice()),
             };
-            let st1 = q1.conv_plan(&xq, &xs, t, &mut y, false, &plan1);
+            let st1 = self.convs1[j].run_int8(q1, &xq, &xs, t, &mut y, false, &plan1);
             let (mut g2, mut b2) = affine(&self.adain2[j]);
             let mut a2 = alpha[1][j].clone();
             if let Some(m) = moe {
@@ -668,7 +668,7 @@ impl AdaInResBlock1 {
                 in_fill: fill2.as_deref(),
                 ..Plan::default()
             };
-            st = q2.conv_plan(&xq2, &xs2, t, &mut xh, true, &plan2);
+            st = self.convs2[j].run_int8(q2, &xq2, &xs2, t, &mut xh, true, &plan2);
         }
         xh
     }
@@ -875,8 +875,8 @@ struct Generator {
     conv_post: Conv,
     src_w: [f32; HARMONICS],
     src_b: f32,
-    stft_basis: Tensor<3>,  // [22, 1, 20]: windowed cos | -sin
-    istft_basis: Tensor<3>, // [22, 1, 20]: windowed inverse rfft
+    /// The source's STFT and the output's iSTFT (shared [`crate::nn::stft`]).
+    stft: crate::nn::stft::Stft,
     /// Frame-gate thresholds per knob level (calibrated energy quantiles).
     gate_levels: Vec<f32>,
     /// Distillation: per stage, the noise branch's output then the resblock
@@ -947,24 +947,6 @@ impl Generator {
         let conv_post = Conv::same(w, &format!("{g}.conv_post"), 7, 1)?;
         let (_, sw) = w.raw(&format!("{g}.m_source.l_linear.weight"))?;
         let (_, sb) = w.raw(&format!("{g}.m_source.l_linear.bias"))?;
-        let bins = N_FFT / 2 + 1;
-        let win = hann();
-        let mut fwd = vec![0.0f32; 2 * bins * N_FFT];
-        let mut inv = vec![0.0f32; 2 * bins * N_FFT];
-        for k in 0..bins {
-            let c = if k == 0 || k == N_FFT / 2 { 1.0 } else { 2.0 };
-            for n in 0..N_FFT {
-                let a = 2.0 * PI * ((k * n) % N_FFT) as f32 / N_FFT as f32;
-                fwd[k * N_FFT + n] = win[n] * a.cos();
-                // DC and Nyquist have no imaginary part: an exact +0 keeps
-                // `atan2` at 0 / π like torch's rfft (f32 `sin(π)` would flip
-                // the sign of the angle bin by bin).
-                let edge = k == 0 || k == N_FFT / 2;
-                fwd[(bins + k) * N_FFT + n] = if edge { 0.0 } else { -win[n] * a.sin() };
-                inv[k * N_FFT + n] = win[n] * c * a.cos() / N_FFT as f32;
-                inv[(bins + k) * N_FFT + n] = -win[n] * c * a.sin() / N_FFT as f32;
-            }
-        }
         Ok(Self {
             ups,
             resblocks,
@@ -975,8 +957,7 @@ impl Generator {
                 .try_into()
                 .map_err(|_| KokoroError::Weights("m_source.l_linear: not 9 weights".into()))?,
             src_b: sb[0],
-            stft_basis: w.up([2 * bins, 1, N_FFT], fwd),
-            istft_basis: w.up([2 * bins, 1, N_FFT], inv),
+            stft: crate::nn::stft::Stft::new(N_FFT, HOP, &hann(), &w.device),
             gate_levels: Vec::new(),
             capture: None,
         })
@@ -1069,32 +1050,7 @@ impl Generator {
         let device = x.device();
         let bins = N_FFT / 2 + 1;
         // STFT (center=True, reflect pad n_fft/2) of the source → [1, 22, frames].
-        let pad = N_FFT / 2;
-        let l = har_src.len();
-        let mut padded = Vec::with_capacity(l + 2 * pad);
-        padded.extend((1..=pad).rev().map(|i| har_src[i]));
-        padded.extend_from_slice(&har_src);
-        padded.extend((0..pad).map(|i| har_src[l - 2 - i]));
-        let src = Tensor::<1>::from_data(
-            TensorData::new(padded, [l + 2 * pad]),
-            (&device, crate::backend::float_dtype(&device)),
-        )
-        .reshape([1, 1, l + 2 * pad]);
-        let spec = crate::nn::conv::conv1d(
-            src,
-            self.stft_basis.clone(),
-            None,
-            &crate::nn::conv::ConvSpec::new(N_FFT).with_stride(HOP),
-        );
-        let fr = spec.dims()[2];
-        let re = spec.clone().slice([0..1, 0..bins, 0..fr]);
-        let im = spec.slice([0..1, bins..2 * bins, 0..fr]);
-        let mag = (re.clone() * re.clone() + im.clone() * im.clone()).sqrt();
-        // atan2 is discontinuous at ±π: an imaginary part of ±rounding
-        // noise on a negative real flips the phase by 2π, and the vocoder
-        // reads raw phase. Pin that edge to +π (PyTorch's +0 convention).
-        let edge = im.clone().abs().lower_equal(mag.clone().mul_scalar(1e-4)).bool_and(re.clone().lower_elem(0.0));
-        let phase = im.atan2(re).mask_fill(edge, PI);
+        let (mag, phase) = self.stft.forward(&har_src, &device);
         let har = Tensor::cat(vec![mag, phase], 1);
 
         // Branch drop: level 1 drops the kernel-11 resblock at the last
@@ -1151,27 +1107,7 @@ impl Generator {
         let fr = x.dims()[2];
         let mag = x.clone().slice([0..1, 0..bins, 0..fr]).exp();
         let ph = x.slice([0..1, bins..2 * bins, 0..fr]).sin();
-        let ri = Tensor::cat(vec![mag.clone() * ph.clone().cos(), mag * ph.sin()], 1);
-        let ola = crate::nn::conv::ConvT::new(self.istft_basis.clone(), None, HOP, 0, 0, 1).forward(ri);
-        // Window-square envelope, trim n_fft/2 each side → HOP * (frames - 1) samples.
-        let full = (fr - 1) * HOP + N_FFT;
-        let win = hann();
-        let mut env = vec![0.0f32; full];
-        for f in 0..fr {
-            for n in 0..N_FFT {
-                env[f * HOP + n] += win[n] * win[n];
-            }
-        }
-        let out_len = HOP * (fr - 1);
-        let inv: Vec<f32> = env[pad..pad + out_len]
-            .iter()
-            .map(|e| if *e > 1e-11 { 1.0 / e } else { 0.0 })
-            .collect();
-        let inv = Tensor::<1>::from_data(
-            TensorData::new(inv, [out_len]),
-            (&device, crate::backend::float_dtype(&device)),
-        );
-        ola.reshape([full]).slice([pad..pad + out_len]) * inv
+        self.stft.inverse(mag, ph)
     }
 }
 
@@ -1283,7 +1219,7 @@ pub struct Kokoro {
     decoder: Decoder,
     device: Device,
     /// Pinned worker pool chosen by [`Self::load`]'s tune (CPU only).
-    pool: Option<std::sync::Arc<rayon::ThreadPool>>,
+    pool: crate::nn::stream::WorkPool,
     /// [`crate::auto::file_id`] of the weights.
     id: String,
     /// Lossy knob levels ([`crate::auto::Knob`]).
@@ -1367,7 +1303,7 @@ impl crate::auto::AutoModel for Kokoro {
     }
 
     fn set_pool(&mut self, pool: Option<std::sync::Arc<rayon::ThreadPool>>) {
-        self.pool = pool;
+        self.pool.set(pool);
     }
 
     fn knobs(&self) -> Vec<crate::auto::Knob> {
@@ -1668,7 +1604,7 @@ impl Kokoro {
             text_encoder: TextEncoder::load(&mut w, 3, 5)?,
             decoder: Decoder::load(&mut w)?,
             device: device.clone(),
-            pool: None,
+            pool: crate::nn::stream::WorkPool::default(),
             id: String::new(),
             knob: KnobLevels::default(),
             energy_rec: None,
@@ -1900,10 +1836,7 @@ impl Kokoro {
 
     /// Run `f` on the tuned pool (or here when there is none).
     fn run<R: Send>(&self, f: impl FnOnce() -> R + Send) -> R {
-        match &self.pool {
-            Some(p) => p.install(f),
-            None => f(),
-        }
+        self.pool.run(f)
     }
 
     fn synth_timed_here(
@@ -2000,20 +1933,15 @@ impl Kokoro {
         let mut rng = noise_seed.map(Rng::new);
         let har = g.source(&f.f0, rng.as_mut());
         let [_, c, steps] = f.x.dims();
-        let m = STREAM_MARGIN;
         let mut pcm = Vec::with_capacity(steps * UPSAMPLE);
-        let (mut a, mut len) = (0, first.max(1));
-        while a < steps {
-            let b = if steps - a <= len + len / 2 { steps } else { a + len };
-            let (lo, hi) = (a.saturating_sub(m), (b + m).min(steps));
+        for w in crate::nn::stream::windows(steps, first, 512, STREAM_MARGIN) {
+            let (lo, hi, a, b) = (w.ctx.start, w.ctx.end, w.keep.start, w.keep.end);
             let x = f.x.clone().slice([0..1, 0..c, lo..hi]);
             let src = har[lo * UPSAMPLE..hi * UPSAMPLE].to_vec();
             let y = readback(g.fwd(x, &f.s_dec, src, &f.energy[lo.min(f.energy.len())..hi.min(f.energy.len())], &self.knob))?;
             let chunk = &y[(a - lo) * UPSAMPLE..(b - lo) * UPSAMPLE];
             sink(chunk);
             pcm.extend_from_slice(chunk);
-            a = b;
-            len = (len * 2).min(512);
         }
         let tm = Timings {
             durations: f.t_dur,

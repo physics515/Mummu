@@ -7,13 +7,17 @@
 //!
 //! - keep 1 (the default): every expert is active, so the grouped executor
 //!   runs: the dense layer, bit for bit;
-//! - `MUMMU_MOE_UNGROUPED=1`: every expert runs on its own and the pool
-//!   scatters their channels: the dense layer again (the test below and the
-//!   parity run check it);
+//! - [`crate::nn::set_experts_only`] (a check hook for tests, not a
+//!   setting): every expert runs on its own and the pool scatters their
+//!   channels: the dense layer again (the test below and the parity test
+//!   check it);
 //! - keep < 1: the coverage router drops experts (their channels are zero).
 //!
 //! Experts are contiguous, balanced runs of output channels (whole groups
-//! for grouped convs; one per direction for an LSTM). Clustering by
+//! for grouped convs; one per direction for an LSTM). Int8 is a property of
+//! experts: once a conv is quantised its experts are lane groups of the int8
+//! kernel ([`QConvExpert`]), and the host int8 path runs through
+//! [`ExpertPool::run_int8`] with them. Clustering by
 //! co-activation, the learned router and fine-tuning come later; they only
 //! change which channels an expert holds and how it is picked, not this path.
 
@@ -26,6 +30,7 @@ use burn::tensor::{Int, Tensor, TensorData};
 use super::conv::{Conv, ConvT};
 use super::lstm::BiLstm;
 use super::moe::{ExpertExec, ExpertPool, SeqLayout, SeqState};
+use crate::flex::conv_i8::{CHUNK, LANE, Moments, Plan, QConv1d};
 use crate::tier::{Precision, Tier};
 
 /// Default experts per conv / projection layer.
@@ -135,13 +140,16 @@ impl crate::auto::QuantSite for MoeLayer<Conv> {
         self.dense.begin_calibration();
     }
     fn quantise(&mut self, amax: Option<Vec<f32>>) -> Result<(), String> {
-        self.dense.quantise(amax)
+        self.dense.quantise(amax)?;
+        self.rebuild();
+        Ok(())
     }
     fn calibration(&self) -> Option<Vec<f32>> {
         self.dense.calibration()
     }
     fn release(&mut self) {
         self.dense.release();
+        self.rebuild();
     }
 }
 
@@ -196,8 +204,75 @@ impl ExpertExec for ConvExpert {
     }
 }
 
+/// Output lane groups `groups` of a conv's int8 kernel: the int8 expert.
+struct QConvExpert {
+    q: Arc<QConv1d>,
+    mask: u64,
+    out: Vec<usize>,
+    halo: (usize, usize),
+}
+
+impl ExpertExec for QConvExpert {
+    fn tier(&self) -> Tier {
+        Tier { device: 0, precision: Precision::Q8 }
+    }
+    fn resident_bytes(&self) -> u64 {
+        (self.out.len() * self.q.ci()) as u64
+    }
+    fn run(&self, _x: &[f32], _rows: usize, _hidden: usize) -> Vec<f32> {
+        unimplemented!("int8 conv expert: sequence form only (run_seq / run_int8)")
+    }
+    fn out_channels(&self) -> &[usize] {
+        &self.out
+    }
+    fn halo(&self) -> (usize, usize) {
+        self.halo
+    }
+    fn int8_groups(&self) -> u64 {
+        self.mask
+    }
+    fn run_seq(&self, x: Tensor<3>, _e: usize, _s: &mut SeqState) -> Tensor<3> {
+        let [b, ci, t] = x.dims();
+        assert_eq!(b, 1, "int8 conv expert: batch 1");
+        let device = x.device();
+        let h = x.into_data().convert::<f32>().try_into_vec::<f32>().expect("conv readback");
+        let (xq, xs) = self.q.quantise_tm(t, |step, row| {
+            for (c, v) in row.iter_mut().enumerate().take(ci) {
+                *v = h[c * t + step];
+            }
+        });
+        let (n, cop) = (self.q.out_len(t), self.q.co_padded());
+        let masks = vec![self.mask; n.div_ceil(CHUNK)];
+        let plan = Plan { out_groups: Some(&masks), out_group: LANE, ..Plan::default() };
+        let mut y = vec![0.0f32; n * cop];
+        let _ = self.q.conv_plan(&xq, &xs, t, &mut y, false, &plan);
+        let o = self.out.len();
+        let mut v = vec![0.0f32; o * n];
+        for (i, &c) in self.out.iter().enumerate() {
+            for s in 0..n {
+                v[i * n + s] = y[s * cop + c];
+            }
+        }
+        Tensor::<1>::from_data(TensorData::new(v, [o * n]), (&device, crate::backend::float_dtype(&device)))
+            .reshape([1, o, n])
+    }
+}
+
 fn conv_experts(c: &Conv, experts: usize) -> Vec<Arc<dyn ExpertExec>> {
     let spec = *c.spec();
+    if let Some(q) = c.int8_shared() {
+        let co = c.channels().1;
+        let lanes = q.co_padded().div_ceil(LANE);
+        assert!(lanes <= 64, "int8 experts: at most 64 lane groups");
+        return split(lanes, experts)
+            .into_iter()
+            .map(|r| {
+                let mask = r.clone().fold(0u64, |m, g| m | 1 << g);
+                let out = (r.start * LANE..(r.end * LANE).min(co)).collect();
+                Arc::new(QConvExpert { q: q.clone(), mask, out, halo: spec.pads() }) as Arc<dyn ExpertExec>
+            })
+            .collect();
+    }
     let (ci, co) = c.channels();
     let g = spec.groups;
     let (cig, cog) = (ci / g, co / g);
@@ -234,8 +309,34 @@ impl MoeLayer<Conv> {
     /// Replace the weights (dense and experts).
     pub fn set_weights(&mut self, w: Tensor<3>, bias: Option<Tensor<1>>) {
         self.dense.set_weights(w, bias);
+        self.rebuild();
+    }
+
+    /// Experts again from the dense layer (after its weights or int8 form
+    /// changed), keeping the pool's keep fraction.
+    fn rebuild(&mut self) {
         let n = self.pool.row_len(0);
+        let keep = self.pool.keep_fraction();
         self.pool = Arc::new(ExpertPool::new(vec![conv_experts(&self.dense, n)]));
+        self.pool.set_keep_fraction(keep);
+    }
+
+    /// The host int8 path through the expert pool: pre-quantised time-major
+    /// input, the caller's per-chunk routing in `plan`. `kernel`: the layer's
+    /// int8 kernel, or a channel-permuted copy of it
+    /// ([`crate::nn::conv_moe::ConvMoe`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_int8(
+        &self,
+        kernel: &QConv1d,
+        xq: &[i8],
+        xs: &[f32],
+        t: usize,
+        out: &mut [f32],
+        accumulate: bool,
+        plan: &Plan<'_>,
+    ) -> Moments {
+        self.pool.run_int8(0, kernel, xq, xs, t, out, accumulate, plan)
     }
 }
 
@@ -487,6 +588,41 @@ mod tests {
             let m = conv(c, 3);
             close(m.forward(x.clone()), dense.clone());
             close(ungrouped(&|s| m.forward_with(x.clone(), s)), dense);
+        }
+        // int8: experts are lane groups of the kernel; alone == grouped
+        {
+            use crate::auto::QuantSite;
+            let spec = ConvSpec::new(3).with_pad(Pad::Same);
+            let c = Conv::new(rnd([96, 40, 3], 14, &dev), Some(rnd([96], 15, &dev)), spec);
+            let x = rnd([1, 40, 150], 16, &dev);
+            let mut m = conv(c, 3);
+            m.quantise(None).expect("int8");
+            assert!(m.int8().is_some());
+            let dense = m.forward(x.clone());
+            close(ungrouped(&|s| m.forward_with(x.clone(), s)), dense);
+            // The host path: pre-quantised input, grouped vs experts alone.
+            let q = m.int8_shared().expect("int8");
+            let t = 150;
+            let h = x.into_data().convert::<f32>().try_into_vec::<f32>().expect("host");
+            let (xq, xs) = q.quantise_tm(t, |step, row| {
+                for (c, v) in row.iter_mut().enumerate().take(40) {
+                    *v = h[c * t + step];
+                }
+            });
+            let cop = q.co_padded();
+            for acc in [false, true] {
+                let base: Vec<f32> = (0..t * cop).map(|i| (i % 7) as f32 * 0.1).collect();
+                let (mut a, mut b) = (base.clone(), base.clone());
+                let pa = m.run_int8(&q, &xq, &xs, t, &mut a, acc, &Plan::default());
+                crate::nn::set_experts_only(true);
+                let pb = m.run_int8(&q, &xq, &xs, t, &mut b, acc, &Plan::default());
+                crate::nn::set_experts_only(false);
+                let d = a.iter().zip(&b).fold(0f32, |d, (x, y)| d.max((x - y).abs()));
+                assert!(d == 0.0, "run_int8 experts alone vs grouped: {d}");
+                let dm = pa.mean.iter().zip(&pb.mean).fold(0f64, |d, (x, y)| d.max((x - y).abs()));
+                let dv = pa.m2.iter().zip(&pb.m2).fold(0f64, |d, (x, y)| d.max((x - y).abs() / x.abs().max(1.0)));
+                assert!(pa.n == pb.n && dm == 0.0 && dv == 0.0, "moments: n {} vs {}, mean {dm}, m2 {dv}", pa.n, pb.n);
+            }
         }
         // transposed conv: plain and grouped
         for (ci, co, g) in [(6, 4, 1), (6, 6, 3)] {

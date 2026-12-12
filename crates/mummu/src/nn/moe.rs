@@ -607,6 +607,13 @@ pub trait ExpertExec: Send + Sync {
     fn seq_energy(&self, _x: &Tensor<3>) -> f32 {
         f32::INFINITY
     }
+
+    /// Int8 form: the output lane groups (bit `g` = channels
+    /// `g·LANE..(g+1)·LANE`) this expert owns in its layer's int8 kernel
+    /// ([`ExpertPool::run_int8`]). 0: not an int8 expert.
+    fn int8_groups(&self) -> u64 {
+        0
+    }
 }
 
 /// [`ExpertWeights`] on a concrete backend's device, exposed as an
@@ -3463,13 +3470,18 @@ impl SeqState {
     }
 }
 
-/// Force sequence layers through their per-expert executors even with every
-/// expert active (`MUMMU_MOE_UNGROUPED=1`): the check that the experts alone
-/// reproduce the dense layer.
-#[must_use]
-pub fn seq_ungrouped() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("MUMMU_MOE_UNGROUPED").is_ok_and(|v| v != "0"))
+static EXPERTS_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Check hook, not a setting: run sequence layers expert by expert even with
+/// every expert active (no grouped executor), so a test can confirm the
+/// experts alone reproduce the dense model. Off in normal use.
+#[doc(hidden)]
+pub fn set_experts_only(on: bool) {
+    EXPERTS_ONLY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn experts_only() -> bool {
+    EXPERTS_ONLY.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 impl ExpertPool {
@@ -3500,7 +3512,7 @@ impl ExpertPool {
         };
         if keep >= 1.0
             && !state.carries()
-            && !seq_ungrouped()
+            && !experts_only()
             && let Some(g) = grouped
         {
             (0..n).for_each(count);
@@ -3545,5 +3557,69 @@ impl ExpertPool {
             .collect();
         let idx = Tensor::<1, burn::tensor::Int>::from_data(burn::tensor::TensorData::new(idx, [out_dim]), &device);
         Tensor::cat(parts, dim).select(dim, idx)
+    }
+}
+
+impl ExpertPool {
+    /// Int8 sequence layer `layer` on pre-quantised time-major input: the
+    /// host vocoder path. Every expert of the layer is a set of output lane
+    /// groups of the layer's int8 kernel `q` ([`ExpertExec::int8_groups`]),
+    /// and the caller's [`crate::flex::conv_i8::Plan`] carries the per-chunk
+    /// routing (frame gate, channel experts, magnitude masks). Normally all
+    /// active experts run as one grouped kernel call; under
+    /// [`set_experts_only`] each runs on its own and owns its lanes of `out`.
+    /// Returns the output moments as [`crate::flex::conv_i8::QConv1d::conv_plan`].
+    ///
+    /// # Panics
+    /// The plan's output groups are not lane groups.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_int8(
+        &self,
+        layer: usize,
+        q: &crate::flex::conv_i8::QConv1d,
+        xq: &[i8],
+        xs: &[f32],
+        t: usize,
+        out: &mut [f32],
+        accumulate: bool,
+        plan: &crate::flex::conv_i8::Plan<'_>,
+    ) -> crate::flex::conv_i8::Moments {
+        use crate::flex::conv_i8::{CHUNK, LANE, Moments, Plan};
+        let n = self.row_len(layer);
+        let masks: Vec<u64> = (0..n).map(|e| self.get(layer, e).int8_groups()).collect();
+        assert!(plan.out_groups.is_none() || plan.out_group == LANE, "int8 experts: lane-group plan");
+        for (e, &m) in masks.iter().enumerate() {
+            if plan.out_groups.is_none_or(|g| g.iter().any(|g| g & m != 0)) {
+                self.hits[layer][e].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        if !experts_only() || masks.iter().any(|&m| m == 0) {
+            return q.conv_plan(xq, xs, t, out, accumulate, plan);
+        }
+        let (rows, cop, co) = (q.out_len(t), q.co_padded(), q.co());
+        let chunks = rows.div_ceil(CHUNK);
+        let base = out.to_vec();
+        for &m in &masks {
+            let mut tmp = if accumulate { base.clone() } else { vec![0.0f32; base.len()] };
+            let em: Vec<u64> = (0..chunks).map(|b| plan.out_groups.map_or(m, |g| g[b] & m)).collect();
+            let pe = Plan { out_groups: Some(&em), out_group: LANE, ..*plan };
+            let _ = q.conv_plan(xq, xs, t, &mut tmp, accumulate, &pe);
+            for r in 0..rows {
+                for g in 0..cop.div_ceil(LANE) {
+                    if m >> g & 1 == 1 {
+                        let (lo, hi) = (r * cop + g * LANE, r * cop + ((g + 1) * LANE).min(cop));
+                        out[lo..hi].copy_from_slice(&tmp[lo..hi]);
+                    }
+                }
+            }
+        }
+        let parts = (0..chunks)
+            .filter(|&b| accumulate || plan.run.is_none_or(|r| r[b]))
+            .map(|b| {
+                let steps = CHUNK.min(rows - b * CHUNK);
+                Moments::of(&out[b * CHUNK * cop..], cop, co, steps)
+            })
+            .collect();
+        Moments::merge(parts, co)
     }
 }
