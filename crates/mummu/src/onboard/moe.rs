@@ -1,0 +1,306 @@
+//! Dense → `MoE` on onboarding, for every graph: each dense `SwiGLU` FFN
+//! becomes one row of a shared [`ExpertPool`], and the pool is the only FFN
+//! path there is.
+//!
+//! **Exact by construction.** The pool keeps the layer's own weights whole
+//! ([`ExpertPool::set_whole`]) and its experts are *views* into them — sets
+//! of neuron columns of `gate`/`up` and rows of `down`, never copies. So:
+//!
+//! - no second rounding: every quantized block is the loader's own;
+//! - keep-all (the baseline every model pays) runs the whole layer as one
+//!   matmul per projection — bit-identical to the dense FFN, same weights
+//!   and summation order (a SUM of per-cluster outputs could not be: the
+//!   down projection's partials would add in another order);
+//! - lossy keep-fractions (auto's to choose — the tuning is parked until
+//!   every model is on this path) route per row over the views.
+//!
+//! [`convert`] makes the conversion with one all-neuron view per layer, so
+//! onboarding costs nothing. [`partition`] replaces the views with
+//! `MoEfication` clusters ([`crate::partition::cluster_neurons`]; balanced
+//! k-means, persisted per weights id) whole quant blocks at a time.
+
+use std::sync::Arc;
+
+use burn::module::Param;
+use burn::tensor::{DType, Int, Tensor, TensorData};
+
+use super::ir::{Block, Graph, PartFfn};
+use crate::nn::hadamard::LayerHadamard;
+use crate::nn::{ExpertExec, ExpertPool, ExpertWeights, SwiGluMlp};
+
+/// Bump when the clustering or its cache format changes.
+const PASS_VERSION: u32 = 2;
+/// Neurons move between clusters in whole quant blocks (the Q4S block along
+/// the neuron axis of `gate`/`up`), so a view never splits a block.
+const CLUSTER_BLOCK: usize = 32;
+
+/// One expert: a set of neurons of a layer's whole weights.
+pub struct ClusterView {
+    whole: ExpertWeights,
+    /// Neuron indices (ascending), on the weights' device.
+    idx: Tensor<1, Int>,
+    tier: crate::tier::Tier,
+}
+
+impl ClusterView {
+    fn new(whole: &ExpertWeights, neurons: &[usize]) -> Self {
+        let device = whole.gate.val().device();
+        let v: Vec<i32> = neurons.iter().map(|&j| i32::try_from(j).expect("neuron index fits i32")).collect();
+        let idx = Tensor::<1, Int>::from_data(TensorData::new(v, [neurons.len()]), (&device, crate::backend::int_dtype(&device)));
+        let precision = match whole.gate.val().dtype() {
+            DType::QFloat(_) => crate::pack::Precision::Q4,
+            _ => crate::pack::Precision::F32,
+        };
+        Self { whole: whole.clone(), idx, tier: crate::tier::Tier { device: 0, precision } }
+    }
+
+    /// A projection's weight, float (a quantized one is read through its
+    /// own blocks: dequantized, never re-rounded).
+    fn float(p: &Param<Tensor<2>>) -> Tensor<2> {
+        let t = p.val();
+        match t.dtype() {
+            DType::QFloat(_) => t.dequantize(),
+            _ => t,
+        }
+    }
+
+    fn gate_act(&self, x: Tensor<2>) -> Tensor<2> {
+        burn::tensor::activation::silu(x.matmul(Self::float(&self.whole.gate).select(1, self.idx.clone())))
+    }
+}
+
+impl ExpertExec for ClusterView {
+    fn tier(&self) -> crate::tier::Tier {
+        self.tier
+    }
+
+    fn resident_bytes(&self) -> u64 {
+        0 // a view: the bytes belong to the layer's whole weights
+    }
+
+    fn run(&self, x: &[f32], rows: usize, hidden: usize) -> Vec<f32> {
+        let device = self.idx.device();
+        let xt = Tensor::<2>::from_data(TensorData::new(x.to_vec(), [rows, hidden]), (&device, crate::backend::float_dtype(&device)));
+        self.run_tensor(xt).into_data().convert::<f32>().try_to_vec::<f32>().expect("cluster output reads back")
+    }
+
+    fn run_tensor(&self, x: Tensor<2>) -> Tensor<2> {
+        let up = x.clone().matmul(Self::float(&self.whole.up).select(1, self.idx.clone()));
+        let act = self.gate_act(x).mul(up);
+        act.matmul(Self::float(&self.whole.down).select(0, self.idx.clone()))
+    }
+
+    fn gate_energy(&self, x: &[f32], rows: usize, hidden: usize) -> Vec<f32> {
+        let device = self.idx.device();
+        let xt = Tensor::<2>::from_data(TensorData::new(x.to_vec(), [rows, hidden]), (&device, crate::backend::float_dtype(&device)));
+        self.gate_act(xt)
+            .powf_scalar(2.0)
+            .sum_dim(1)
+            .reshape([rows])
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .expect("gate energy reads back")
+    }
+}
+
+fn whole_of(m: &SwiGluMlp) -> ExpertWeights {
+    ExpertWeights {
+        gate: m.gate_proj.weight.clone(),
+        up: m.up_proj.weight.clone(),
+        down: m.down_proj.weight.clone(),
+    }
+}
+
+fn pool_of_folded(layers: &[ExpertWeights], views: &[Vec<Vec<usize>>], folds: &[Option<LayerHadamard>]) -> Arc<ExpertPool> {
+    let slots = layers
+        .iter()
+        .zip(views)
+        .map(|(w, v)| v.iter().map(|n| Arc::new(ClusterView::new(w, n)) as Arc<dyn ExpertExec>).collect())
+        .collect();
+    let pool = Arc::new(ExpertPool::new(slots));
+    for (l, w) in layers.iter().enumerate() {
+        pool.set_whole_folded(l, w.clone(), folds[l].clone());
+    }
+    pool
+}
+
+/// Convert dense FFNs (`mlps`, in layer order) into one shared pool: one
+/// all-neuron view per layer until [`partition`] clusters them. The
+/// returned parts go into the graph's FFN nodes.
+#[must_use]
+pub fn convert(mlps: &[SwiGluMlp]) -> Vec<PartFfn> {
+    convert_folded(mlps, &vec![None; mlps.len()])
+}
+
+/// [`convert`] for FFNs whose weights are partly stored in a folded
+/// Hadamard basis (`folds`, per FFN): keep-all applies the folds exactly.
+/// A layer with a folded `down` keeps one all-neuron view (its rotation
+/// mixes every neuron, so no subset is a valid expert).
+#[must_use]
+pub fn convert_folded(mlps: &[SwiGluMlp], folds: &[Option<LayerHadamard>]) -> Vec<PartFfn> {
+    let layers: Vec<ExpertWeights> = mlps.iter().map(whole_of).collect();
+    let views: Vec<Vec<Vec<usize>>> = layers.iter().map(|w| vec![(0..w.gate.val().dims()[1]).collect()]).collect();
+    let pool = pool_of_folded(&layers, &views, folds);
+    (0..layers.len()).map(|layer| PartFfn { pool: Arc::clone(&pool), layer, remote: None }).collect()
+}
+
+/// The pool of `g`'s FFNs (all FFN nodes share one).
+#[must_use]
+pub fn pool(g: &Graph) -> Option<Arc<ExpertPool>> {
+    g.nodes.iter().find_map(|n| match &n.block {
+        Block::Ffn(p) => Some(Arc::clone(&p.pool)),
+        _ => None,
+    })
+}
+
+fn host(t: Tensor<2>) -> Vec<f32> {
+    let t = match t.dtype() {
+        DType::QFloat(_) => t.dequantize(),
+        _ => t,
+    };
+    t.into_data().convert::<f32>().try_to_vec::<f32>().expect("FFN weight reads back as f32")
+}
+
+/// The persisted block clustering of FFN `layer`, or a fresh one: balanced
+/// k-means over whole [`CLUSTER_BLOCK`]-neuron blocks (each block's feature
+/// is its neurons' mean `gate ‖ up` vector). Returns neuron lists.
+fn clusters(id: &str, layer: usize, w: &ExpertWeights, want: usize) -> Vec<Vec<usize>> {
+    let gate = host(w.gate.val());
+    let up = host(w.up.val());
+    let inter = w.gate.val().dims()[1];
+    let hidden = gate.len() / inter;
+    let blocks = inter / CLUSTER_BLOCK;
+    let count = crate::partition::cluster_count(blocks, want, 1);
+    let key = format!("onboard-blocks-v{PASS_VERSION}-{id}-c{count}-l{layer}");
+    let perm = crate::persist::read(&key)
+        .and_then(|s| serde_json::from_str::<Vec<usize>>(&s).ok())
+        .filter(|p| p.len() == blocks)
+        .unwrap_or_else(|| {
+            // Mean feature per block.
+            let mean = |m: &[f32]| -> Vec<f32> {
+                let mut out = vec![0f32; hidden * blocks];
+                for h in 0..hidden {
+                    for b in 0..blocks {
+                        let row = &m[h * inter + b * CLUSTER_BLOCK..h * inter + (b + 1) * CLUSTER_BLOCK];
+                        out[h * blocks + b] = row.iter().sum::<f32>() / CLUSTER_BLOCK as f32;
+                    }
+                }
+                out
+            };
+            let (perm, _) = crate::partition::cluster_neurons(&mean(&gate), &mean(&up), hidden, blocks, count, layer as u64);
+            if !id.is_empty()
+                && let Ok(s) = serde_json::to_string(&perm)
+            {
+                crate::persist::write(&key, &s);
+            }
+            perm
+        });
+    perm.chunks(blocks / count)
+        .map(|bs| {
+            let mut n: Vec<usize> = bs.iter().flat_map(|&b| b * CLUSTER_BLOCK..(b + 1) * CLUSTER_BLOCK).collect();
+            n.sort_unstable();
+            n
+        })
+        .collect()
+}
+
+/// Cluster every FFN of `g` into about `want` experts per layer (views
+/// over whole quant blocks) — what a lossy keep-fraction routes over.
+/// Keep-all is unchanged (the whole layer, fused). `id` keys the cache.
+pub fn partition(g: &mut Graph, id: &str, want: usize) {
+    let ffns = g.ffn_nodes();
+    let Some(old) = pool(g) else { return };
+    let layers: Vec<ExpertWeights> = (0..old.num_layers())
+        .map(|l| old.whole_weights(l).expect("a converted layer keeps its whole weights"))
+        .collect();
+    let folds: Vec<Option<LayerHadamard>> = (0..layers.len()).map(|l| old.whole_folds(l)).collect();
+    let views: Vec<Vec<Vec<usize>>> = layers
+        .iter()
+        .enumerate()
+        .map(|(l, w)| match &folds[l] {
+            // Folded bases need the rotation inside each view: not yet.
+            Some(_) => vec![(0..w.gate.val().dims()[1]).collect()],
+            None => clusters(id, l, w, want),
+        })
+        .collect();
+    let pool = pool_of_folded(&layers, &views, &folds);
+    pool.set_keep_fraction(old.keep_fraction());
+    for (l, &ni) in ffns.iter().enumerate() {
+        let Block::Ffn(old) = &g.nodes[ni].block else { unreachable!("ffn_nodes") };
+        let remote = old.remote.clone();
+        g.nodes[ni].block = Block::Ffn(PartFfn { pool: Arc::clone(&pool), layer: l, remote });
+    }
+}
+
+/// A routed pool (`slots`, `[layer][expert]`) with each layer's shared
+/// expert (`shared[layer]`) joined as one more unit of the same row: an
+/// all-neuron view whose whole weights run fused at keep-all
+/// ([`ExpertPool::run_dense`]) — routed and shared experts in one pool.
+#[must_use]
+pub fn with_shared(slots: Vec<Vec<Arc<dyn ExpertExec>>>, shared: &[SwiGluMlp]) -> ExpertPool {
+    assert_eq!(slots.len(), shared.len(), "one shared expert per routed layer");
+    let wholes: Vec<ExpertWeights> = shared.iter().map(whole_of).collect();
+    let slots = slots
+        .into_iter()
+        .zip(&wholes)
+        .map(|(mut row, w)| {
+            row.push(Arc::new(ClusterView::new(w, &(0..w.gate.val().dims()[1]).collect::<Vec<_>>())) as Arc<dyn ExpertExec>);
+            row
+        })
+        .collect();
+    let pool = ExpertPool::new(slots);
+    for (l, w) in wholes.into_iter().enumerate() {
+        pool.set_whole(l, w);
+    }
+    pool
+}
+
+/// A dense `fc2(gelu(fc1(x)))` FFN (biased; Whisper/BERT-style) as one pool
+/// unit: the whole layer, run as it was — the keep-all baseline for an FFN
+/// whose expert form (a GELU [`ExpertExec`] family) is not split yet.
+pub struct GeluMlp {
+    pub fc1: burn::nn::Linear,
+    pub fc2: burn::nn::Linear,
+}
+
+impl GeluMlp {
+    fn forward(&self, x: Tensor<2>) -> Tensor<2> {
+        let [n, h] = x.dims();
+        let y = crate::nn::linear(&self.fc2, burn::tensor::activation::gelu(crate::nn::linear(&self.fc1, x.reshape([1, n, h]))));
+        y.reshape([n, h])
+    }
+}
+
+impl ExpertExec for GeluMlp {
+    fn tier(&self) -> crate::tier::Tier {
+        crate::tier::Tier { device: 0, precision: crate::pack::Precision::F32 }
+    }
+
+    fn resident_bytes(&self) -> u64 {
+        0 // the layer's own weights
+    }
+
+    fn run(&self, x: &[f32], rows: usize, hidden: usize) -> Vec<f32> {
+        let device = self.fc1.weight.val().device();
+        let xt = Tensor::<2>::from_data(TensorData::new(x.to_vec(), [rows, hidden]), (&device, crate::backend::float_dtype(&device)));
+        self.forward(xt).into_data().convert::<f32>().try_to_vec::<f32>().expect("FFN output reads back")
+    }
+
+    fn run_tensor(&self, x: Tensor<2>) -> Tensor<2> {
+        self.forward(x)
+    }
+
+    fn run_tensor_resident(&self, x: Tensor<2>) -> Tensor<2> {
+        self.forward(x)
+    }
+}
+
+/// Dense GELU FFNs (`(fc1, fc2)` per layer) as rows of one shared pool,
+/// one whole-layer unit each.
+#[must_use]
+pub fn convert_gelu(mlps: Vec<GeluMlp>) -> Vec<PartFfn> {
+    let n = mlps.len();
+    let pool = Arc::new(ExpertPool::new(mlps.into_iter().map(|m| vec![Arc::new(m) as Arc<dyn ExpertExec>]).collect()));
+    (0..n).map(|layer| PartFfn { pool: Arc::clone(&pool), layer, remote: None }).collect()
+}

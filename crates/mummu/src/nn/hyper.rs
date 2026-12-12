@@ -1,5 +1,5 @@
-//! Hyper-connections: the grouped-norm low-rank stream mixer and the
-//! `2·sigmoid(inject)` combine.
+//! Hyper-connections (generic graph block; first shipped by qwen4exp): the
+//! grouped-norm low-rank stream mixer and the `2·sigmoid(inject)` combine.
 //!
 //! qwen4exp has no `attn_norm`/`ffn_norm`/`output_norm`. Instead the residual
 //! is `H` parallel streams (`[b, t, H·E]`, **stream-major**: stream `s` is
@@ -25,13 +25,13 @@
 use burn::module::{Module, Param};
 use burn::nn::Linear;
 use burn::tensor::{DType, Tensor, activation};
-pub(super) use crate::nn::linear as linear3;
+pub(crate) use crate::nn::linear as linear3;
 use mummu_num::f32_from_usize;
 
 /// A bias-free `Linear` around a ready `[in, out]` weight (possibly packed).
 /// Building the struct directly skips `LinearConfig::init`'s random fill,
 /// which the loader would immediately overwrite.
-pub(super) fn linear_from(weight: Tensor<2>) -> Linear {
+pub(crate) fn linear_from(weight: Tensor<2>) -> Linear {
     Linear {
         weight: Param::from_tensor(weight),
         bias: None,
@@ -45,7 +45,7 @@ pub(super) fn linear_from(weight: Tensor<2>) -> Linear {
 /// `x · rsqrt(mean(x²) + eps)` both keep eps INSIDE the root. The mean is taken
 /// in f32 (as burn's `RmsNorm` does) so an f16 activation cannot overflow the
 /// square.
-pub(super) fn grouped_rms(x: Tensor<3>, gamma: Tensor<1>, groups: usize, eps: f64) -> Tensor<3> {
+pub(crate) fn grouped_rms(x: Tensor<3>, gamma: Tensor<1>, groups: usize, eps: f64) -> Tensor<3> {
     let [b, t, width] = x.dims();
     assert!(
         groups > 0 && width.is_multiple_of(groups),

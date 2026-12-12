@@ -262,6 +262,22 @@ fn layer_forward(
         .forward(linear(&layer.output, inter).add(x))
 }
 
+/// A random-weight toy, for tests elsewhere in the crate.
+#[cfg(test)]
+pub(crate) fn toy_for_tests(device: &Device) -> LoadedMiniLm {
+    let config = BertConfig {
+        vocab_size: 50,
+        hidden_size: 16,
+        num_hidden_layers: 2,
+        num_attention_heads: 4,
+        intermediate_size: 32,
+        max_position_embeddings: 64,
+        type_vocab_size: 2,
+        layer_norm_eps: 1e-12,
+    };
+    LoadedMiniLm { model: build(&config, device), config }
+}
+
 impl LoadedMiniLm {
     /// Encode one tokenized string (`ids` + `mask`, 1.0 = real token) into a
     /// masked-mean-pooled, **L2-normalized** sentence embedding of

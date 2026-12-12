@@ -903,6 +903,12 @@ pub struct ExpertPool {
     energy: Vec<Vec<std::sync::atomic::AtomicU64>>,
     /// Dense-path rows offered / computed (skip accounting).
     dense_rows: [std::sync::atomic::AtomicU64; 2],
+    /// Per layer, the layer's whole (unsplit) `SwiGLU` weights when its
+    /// units are views into them (a converted dense FFN): keep-all then
+    /// runs them as ONE matmul per projection — bit-exact with the dense
+    /// FFN (same weights, same summation order), no routing. `None` for
+    /// pools of separately stored experts.
+    whole: Vec<std::sync::RwLock<Option<(ExpertWeights, Option<super::hadamard::LayerHadamard>)>>>,
     /// The router's keep-fraction (f32 bits): per row, the remote units
     /// whose gate energy covers this share of the row's total run, the rest
     /// are skipped. `1.0` = every unit runs (the exact path).
@@ -953,7 +959,9 @@ impl ExpertPool {
             .iter()
             .map(|l| (0..l.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect())
             .collect();
+        let whole = (0..slots.len()).map(|_| std::sync::RwLock::new(None)).collect();
         Self {
+            whole,
             keep: std::sync::atomic::AtomicU32::new(1.0f32.to_bits()),
             k_cap: std::sync::atomic::AtomicUsize::new(0),
             hot,
@@ -979,6 +987,50 @@ impl ExpertPool {
                 std::sync::atomic::AtomicU64::new(0),
             ],
         }
+    }
+
+    /// Give `layer` its whole `SwiGLU` weights (its units being views into
+    /// them): keep-all then runs one fused matmul per projection.
+    pub fn set_whole(&self, layer: usize, weights: ExpertWeights) {
+        self.set_whole_folded(layer, weights, None);
+    }
+
+    /// [`Self::set_whole`] for weights stored partly in a folded Hadamard
+    /// basis: the fused run transforms each folded projection's input, as
+    /// [`super::SwiGluMlp::forward_parts`] does.
+    pub fn set_whole_folded(&self, layer: usize, weights: ExpertWeights, had: Option<super::hadamard::LayerHadamard>) {
+        *self.whole[layer]
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((weights, had));
+    }
+
+    /// `layer`'s fold argument, when its whole weights are folded.
+    #[must_use]
+    pub fn whole_folds(&self, layer: usize) -> Option<super::hadamard::LayerHadamard> {
+        self.whole[layer]
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|(_, h)| h.clone())
+    }
+
+    /// `layer`'s whole weights, when its units are views into them.
+    #[must_use]
+    pub fn whole_weights(&self, layer: usize) -> Option<ExpertWeights> {
+        self.whole[layer]
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|(w, _)| w.clone())
+    }
+
+    /// Does `layer` run fused at keep-all?
+    #[must_use]
+    pub fn has_whole(&self, layer: usize) -> bool {
+        self.whole[layer]
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
     }
 
     /// Output energy accumulated per executor since the last call (flat,
@@ -1159,14 +1211,9 @@ pub fn trace_us() -> u128 {
         .as_micros()
 }
 
-/// Which layer (if any) the timeline trace follows (`MUMMU_TRACE_LAYER`).
+/// Which layer (if any) the timeline trace follows (`MUMMU_TRACE=timeline=<layer>`).
 pub fn trace_layer() -> Option<usize> {
-    static ON: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("MUMMU_TRACE_LAYER")
-            .ok()
-            .and_then(|v| v.parse().ok())
-    })
+    crate::trace::value("timeline").and_then(|v| v.parse().ok())
 }
 
 /// Raise the calling worker thread above the trunk's gemm pool. The pool
@@ -1263,7 +1310,7 @@ fn run_with_native_fallback(exec: &std::sync::Arc<dyn ExpertExec>, xt: &Tensor<2
 /// real GPU time surfacing at first byte access. So the third design
 /// makes the WORKER touch the bytes (`to_vec` in the accumulate): the
 /// fence wait lands here, concurrent with whatever the caller still has
-/// to do. The layer timeline (`MUMMU_TRACE_LAYER`) then showed how little
+/// to do. The layer timeline (`MUMMU_TRACE=timeline=<layer>`) then showed how little
 /// that is: remote-heavy layers keep ~1 local cluster, so the caller
 /// reaches the join ~1 ms after the enqueue and ~26 ms of GPU time is
 /// exposed with nothing to overlap against. Measured per cluster at m=1:
@@ -1459,6 +1506,27 @@ impl ExpertPool {
         // per-layer round trip that dominated the 27B's decode.
         let keep = self.keep_fraction();
         if skip.is_none() && keep >= 1.0 {
+            // Keep-all over a converted dense FFN: the whole layer, fused.
+            if let Some((w, had)) = self.whole[layer]
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+            {
+                return Some(match had {
+                    None => w.swiglu(xt),
+                    Some(h) => {
+                        use super::hadamard::Fold;
+                        use super::linear::project;
+                        let f = h.folds;
+                        let xr = (f.has(Fold::Gate) || f.has(Fold::Up)).then(|| h.consts.forward(xt.clone()));
+                        let pick = |on: bool| if on { xr.clone().expect("rotated input") } else { xt.clone() };
+                        let g = activation::silu(project(pick(f.has(Fold::Gate)), w.gate.val()));
+                        let act = g.mul(project(pick(f.has(Fold::Up)), w.up.val()));
+                        let act = if f.has(Fold::Down) { h.consts.forward(act) } else { act };
+                        project(act, w.down.val())
+                    }
+                });
+            }
             return self.run_dense_exact(layer, &execs, &xt);
         }
 

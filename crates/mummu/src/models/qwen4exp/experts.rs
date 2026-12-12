@@ -1237,10 +1237,11 @@ impl crate::nn::ExpertExec for HotExpert {
 }
 
 /// The shared [`crate::nn::ExpertPool`] over every expert of `store`, all
-/// in the cold tier.
+/// in the cold tier, with each layer's shared expert (`shared[layer]`) as
+/// the row's last unit ([`crate::onboard::moe::with_shared`]).
 #[must_use]
-pub fn expert_pool(store: &Arc<RoutedExperts>) -> crate::nn::ExpertPool {
-    crate::nn::ExpertPool::new(
+pub fn expert_pool(store: &Arc<RoutedExperts>, shared: &[crate::nn::SwiGluMlp]) -> crate::nn::ExpertPool {
+    crate::onboard::moe::with_shared(
         (0..store.n_layers())
             .map(|layer| {
                 (0..store.n_experts())
@@ -1251,7 +1252,16 @@ pub fn expert_pool(store: &Arc<RoutedExperts>) -> crate::nn::ExpertPool {
                     .collect()
             })
             .collect(),
+        shared,
     )
+}
+
+/// [`route`] then [`members`]: the graph's routing function.
+///
+/// # Errors
+/// As [`route`] / [`members`].
+pub fn route_members(logits: &[f32], n: usize, n_experts: usize, k: usize) -> Result<Vec<Vec<(usize, f32)>>, String> {
+    route(logits, n, n_experts, k).and_then(|r| members(&r, n_experts))
 }
 
 /// `routing` as the pool's per-expert `(row, weight)` lists.

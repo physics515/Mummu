@@ -86,6 +86,20 @@ pub trait CausalLm {
         self.forward(new_ids, past, cache, device)
     }
 
+    /// The trunk hidden rows the last forward produced, `[rows, d]` (every
+    /// row of that forward, before any head span) — what a multi-token-
+    /// prediction drafter reads. `None` for a model without MTP layers.
+    fn last_hidden(&self, _cache: &Self::Cache) -> Option<Tensor<2>> {
+        None
+    }
+
+    /// A drafter over the checkpoint's own multi-token-prediction layers
+    /// ([`crate::onboard::mtp::MtpDrafter`]), when it has any. The shared
+    /// decode driver feeds it [`Self::last_hidden`] after every forward.
+    fn mtp_drafter(&self) -> Option<Box<dyn crate::spec::Drafter + Send + '_>> {
+        None
+    }
+
     /// Full decode: prefill once, then one token per step, stopping at EOS,
     /// `max_tokens`, or a `Break` from `on_token` (streaming + cooperative
     /// cancellation). Greedy (`temperature == 0`) keeps the argmax on-device.
