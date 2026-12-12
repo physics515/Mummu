@@ -60,6 +60,7 @@ pub mod models;
 pub mod nn;
 pub mod pack;
 pub mod persist;
+pub mod trace;
 pub mod partition;
 pub mod plan;
 pub mod prof;

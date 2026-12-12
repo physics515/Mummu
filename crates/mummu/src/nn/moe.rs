@@ -1176,14 +1176,9 @@ pub fn trace_us() -> u128 {
         .as_micros()
 }
 
-/// Which layer (if any) the timeline trace follows (`MUMMU_TRACE_LAYER`).
+/// Which layer (if any) the timeline trace follows (`MUMMU_TRACE=timeline=<layer>`).
 pub fn trace_layer() -> Option<usize> {
-    static ON: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("MUMMU_TRACE_LAYER")
-            .ok()
-            .and_then(|v| v.parse().ok())
-    })
+    crate::trace::value("timeline").and_then(|v| v.parse().ok())
 }
 
 /// Raise the calling worker thread above the trunk's gemm pool. The pool
@@ -1280,7 +1275,7 @@ fn run_with_native_fallback(exec: &std::sync::Arc<dyn ExpertExec>, xt: &Tensor<2
 /// real GPU time surfacing at first byte access. So the third design
 /// makes the WORKER touch the bytes (`to_vec` in the accumulate): the
 /// fence wait lands here, concurrent with whatever the caller still has
-/// to do. The layer timeline (`MUMMU_TRACE_LAYER`) then showed how little
+/// to do. The layer timeline (`MUMMU_TRACE=timeline=<layer>`) then showed how little
 /// that is: remote-heavy layers keep ~1 local cluster, so the caller
 /// reaches the join ~1 ms after the enqueue and ~26 ms of GPU time is
 /// exposed with nothing to overlap against. Measured per cluster at m=1:

@@ -1,6 +1,5 @@
 //! Teacher-forced per-op comparison against a FULL-precision llama.cpp dump:
-//! a parity DIAGNOSTIC, off unless `MUMMU_GRAPH_TEACHER` (or the older
-//! `MUMMU_QWEN4EXP_TEACHER`) names a dump. Any graph node carrying a
+//! a parity DIAGNOSTIC, off unless `MUMMU_TRACE=teacher=<dump dir>`. Any graph node carrying a
 //! [`super::ir::Tag`] is taught/compared under its tag's name; the qwen4exp
 //! ingest tags its nodes with llama.cpp's names.
 //!
@@ -19,7 +18,7 @@
 //! little-endian values in ggml flat order. That order is ours: a ggml
 //! `{E, H, T}` tensor at `e + E·(s + H·t)` is our stream-major `[1, T, H·E]`.
 //!
-//! `MUMMU_QWEN4EXP_TEACHER_FORCE=0` compares without replacing, which shows
+//! `MUMMU_TRACE=teacher=<dir>,teacher-compare` compares without replacing, which shows
 //! how the free-running difference grows instead.
 
 use std::collections::HashMap;
@@ -43,7 +42,7 @@ struct Teacher {
 fn teacher() -> Option<&'static Teacher> {
     static T: OnceLock<Option<Teacher>> = OnceLock::new();
     T.get_or_init(|| {
-        let dir = PathBuf::from(std::env::var_os("MUMMU_GRAPH_TEACHER").or_else(|| std::env::var_os("MUMMU_QWEN4EXP_TEACHER"))?);
+        let dir = PathBuf::from(crate::trace::value("teacher")?);
         let index = std::fs::read_to_string(dir.join("index.tsv"))
             .unwrap_or_else(|e| panic!("teacher index {}: {e}", dir.display()));
         let mut entries = HashMap::new();
@@ -61,7 +60,7 @@ fn teacher() -> Option<&'static Teacher> {
                 },
             );
         }
-        let force = std::env::var("MUMMU_GRAPH_TEACHER_FORCE").or_else(|_| std::env::var("MUMMU_QWEN4EXP_TEACHER_FORCE")).map_or(true, |v| v != "0");
+        let force = !crate::trace::on("teacher-compare");
         eprintln!(
             "[qwen4exp-teacher] {} tensors from {} (force={force})",
             entries.len(),

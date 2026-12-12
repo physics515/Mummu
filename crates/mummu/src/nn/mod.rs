@@ -59,7 +59,7 @@ pub fn rms_norm(dim: usize, eps: f64, device: &burn::tensor::Device) -> burn::nn
 /// workload.
 pub const MAX_CONTEXT_TOKENS: usize = 131_072;
 
-/// Debug: print a tensor's row-0 head under `MUMMU_LAYER_TRACE`.
+/// Debug: print a tensor's row-0 head under `MUMMU_TRACE=layer`.
 pub(crate) fn trace_tensor<const D: usize>(name: &str, t: &burn::tensor::Tensor<D>) {
     if !layer_trace() {
         return;
@@ -80,8 +80,7 @@ pub(crate) fn trace_tensor<const D: usize>(name: &str, t: &burn::tensor::Tensor<
     );
 }
 
-/// Per-layer residual dump (`MUMMU_LAYER_TRACE=1`) — debug only.
+/// Per-layer residual dump (`MUMMU_TRACE=layer`) — debug only.
 pub(crate) fn layer_trace() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("MUMMU_LAYER_TRACE").is_ok())
+    crate::trace::on("layer")
 }

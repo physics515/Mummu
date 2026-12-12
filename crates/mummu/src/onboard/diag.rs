@@ -1,31 +1,16 @@
-//! Graph-wide diagnostics, all env-gated and off by default — what used
-//! to live inside individual models' private forwards, now available to
-//! every graph:
-//!
-//! - `MUMMU_GRAPH_TRACE=1` (alias `MUMMU_QWEN4EXP_TRACE`): llama.cpp
-//!   `eval-callback`-style summaries of every tagged node's output.
-//! - `MUMMU_GRAPH_TEACHER=<dump>`: teacher forcing against a llama.cpp
-//!   dump at every tagged node ([`super::teacher`]).
-//! - `MUMMU_LAYER_TRACE=1`: every tagged node's output (sum, first values).
-//! - `MUMMU_POOL_TRACE=1`: accelerator pool reserved / in-use peaks over a
-//!   prefill span ([`PoolTrace`]).
-//! - `MUMMU_RESIDUAL_PROBE=1`: residual geometry at a remote FFN merge
-//!   ([`residual_probe_report`]).
-//! - `MUMMU_LOOKAHEAD=verify`: radial lookahead verify at remote FFN
-//!   merges (see `run`).
+//! Graph-wide diagnostics, all switched by `MUMMU_TRACE` (see
+//! [`crate::trace`]): `graph`, `layer`, `teacher=<dir>`, `pool`,
+//! `residual`, `lookahead`. What used to live inside individual models'
+//! private forwards, available to every graph.
 
 use burn::tensor::{Device, Tensor};
 
-/// `MUMMU_QWEN4EXP_TRACE=1`: print the named intermediates llama.cpp's
+/// `MUMMU_TRACE=graph`: print the named intermediates llama.cpp's
 /// `llama-eval-callback` prints (whole-tensor sum, last-token first/last 3
 /// values per stream), so a parity failure can be walked to the FIRST op
 /// that diverges instead of guessed at. One env read per process.
 pub fn trace_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("MUMMU_GRAPH_TRACE").or_else(|_| std::env::var("MUMMU_QWEN4EXP_TRACE"))
-            .is_ok_and(|v| !(v.is_empty() || v == "0" || v.eq_ignore_ascii_case("off")))
-    })
+    crate::trace::on("graph")
 }
 
 /// Print one `[b, t, W]` intermediate: the sum over every element, then the
@@ -65,13 +50,12 @@ pub fn trace3(name: &str, x: &Tensor<3>, groups: usize) {
 }
 
 
-/// Allocator trace on? (`MUMMU_POOL_TRACE=1`): every prefill span samples the
+/// Allocator trace on? (`MUMMU_TRACE=pool`): every prefill span samples the
 /// accelerator's pool after each node there and reports the peaks — what a
 /// request's working set really is, against what the pool keeps. Each
 /// sample waits for the device, so this slows prefill; diagnosis only.
 pub fn pool_trace() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("MUMMU_POOL_TRACE").is_ok())
+    crate::trace::on("pool")
 }
 
 /// One forward span's pool readings on its accelerator.
@@ -115,16 +99,14 @@ impl PoolTrace {
     }
 }
 
-/// Residual-geometry probe on? (`MUMMU_RESIDUAL_PROBE=1`).
+/// Residual-geometry probe on? (`MUMMU_TRACE=residual`).
 pub fn residual_probe() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("MUMMU_RESIDUAL_PROBE").is_ok())
+    crate::trace::on("residual")
 }
 
-/// Radial lookahead verify on? (`MUMMU_LOOKAHEAD=verify`).
+/// Radial lookahead verify on? (`MUMMU_TRACE=lookahead`).
 pub fn lookahead_verify() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("MUMMU_LOOKAHEAD").is_ok_and(|v| v.eq_ignore_ascii_case("verify")))
+    crate::trace::on("lookahead")
 }
 
 fn sum(t: Tensor<3>) -> f32 {

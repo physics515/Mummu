@@ -927,24 +927,20 @@ pub fn pack_actions(
 pub use crate::partition::ffn_names;
 
 #[cfg(test)]
-/// Verify-mode radial lookahead on? (`MUMMU_LOOKAHEAD=verify`). One env
+/// Verify-mode radial lookahead on? (`MUMMU_TRACE=lookahead`). One env
 /// read per process; anything but `verify` is off — there is no commit mode
 /// until verify-mode acceptance earns it.
 fn lookahead_verify() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("MUMMU_LOOKAHEAD").is_ok_and(|v| v.eq_ignore_ascii_case("verify"))
-    })
+    crate::trace::on("lookahead")
 }
 
 #[cfg(test)]
-/// Allocator trace on? (`MUMMU_POOL_TRACE=1`): every prefill span samples the
+/// Allocator trace on? (`MUMMU_TRACE=pool`): every prefill span samples the
 /// accelerator's pool after each of its layers there and reports the peaks
 /// — what a request's working set really is, against what the pool keeps.
 /// Each sample waits for the device, so this slows prefill; diagnosis only.
 fn pool_trace() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("MUMMU_POOL_TRACE").is_ok())
+    crate::trace::on("pool")
 }
 
 #[cfg(test)]
@@ -991,10 +987,9 @@ impl PoolTrace {
 }
 
 #[cfg(test)]
-/// Residual-geometry probe on? (`MUMMU_RESIDUAL_PROBE=1`).
+/// Residual-geometry probe on? (`MUMMU_TRACE=residual`).
 fn residual_probe() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("MUMMU_RESIDUAL_PROBE").is_ok())
+    crate::trace::on("residual")
 }
 
 #[cfg(test)]
@@ -1829,7 +1824,7 @@ impl LoadedQwen35 {
             }
             let pending = self.enqueue_remote_ffn(li, &h2, device);
             let (gate, mut ffn) = layer.mlp.forward_parts(&h2, lh.as_ref());
-            // RADIAL LOOKAHEAD (MUMMU_LOOKAHEAD=verify): the dGPU is still
+            // RADIAL LOOKAHEAD (MUMMU_TRACE=lookahead): the dGPU is still
             // draining this layer's remote FFN on its worker; the main
             // thread's wait is the window (see `lookahead_trunk`).
             if lookahead_verify() && pending.is_some() && li + 1 < n_layers && ffn.dims()[1] == 1 {
@@ -1876,7 +1871,7 @@ impl LoadedQwen35 {
     #[cfg(test)]
     /// Layer `li`'s token mixer over the residual `x`: the input norm, then
     /// gated attention or Gated `DeltaNet` (advancing `kv`), with the block
-    /// output traced under `MUMMU_LAYER_TRACE`.
+    /// output traced under `MUMMU_TRACE=layer`.
     fn attn_step(
         &self,
         li: usize,
@@ -1947,7 +1942,7 @@ impl LoadedQwen35 {
     }
 
     #[cfg(test)]
-    /// RADIAL LOOKAHEAD (`MUMMU_LOOKAHEAD=verify`): while the dGPU drains
+    /// RADIAL LOOKAHEAD (`MUMMU_TRACE=lookahead`): while the dGPU drains
     /// layer `li`'s remote FFN, run layer `li+1`'s trunk on the known prefix
     /// `a = x + local_ffn` now, on SCRATCH state (tensor clones are
     /// refcounts; burn ops never mutate in place, and the real cache entry
@@ -2558,7 +2553,7 @@ impl crate::capture::StaticDecode for LoadedQwen35 {
 }
 
 #[cfg(test)]
-/// The lookahead-verify tally (`MUMMU_LOOKAHEAD=verify`): how many layers'
+/// The lookahead-verify tally (`MUMMU_TRACE=lookahead`): how many layers'
 /// speculative post-attention states were scored, the worst relative
 /// error, and how many landed under each acceptance threshold.
 #[derive(Default)]
@@ -2701,7 +2696,7 @@ fn merge_remote(li: usize, x: &Tensor<3>, ffn: Tensor<3>, remote: Tensor<2>) -> 
 }
 
 #[cfg(test)]
-/// Residual-geometry probe (`MUMMU_RESIDUAL_PROBE=1`): the radial split
+/// Residual-geometry probe (`MUMMU_TRACE=residual`): the radial split
 /// `N(a+b) = alpha*N(a) + rstd(a+b)*(g.*b_perp)` is exact, so lookahead's
 /// commit-mode viability is the size of `b_perp` against `a` — measured,
 /// not argued. `a` is the local prefix `x + ffn`, `remote` the late piece.
@@ -2733,7 +2728,7 @@ fn residual_probe_report(li: usize, a: Tensor<3>, remote: &Tensor<3>) {
 }
 
 #[cfg(test)]
-/// `MUMMU_LAYER_TRACE`: the residual after layer `li`.
+/// `MUMMU_TRACE=layer`: the residual after layer `li`.
 fn trace_residual(li: usize, x: &Tensor<3>) {
     let v = x
         .clone()
